@@ -274,7 +274,14 @@ private fun StatusBar(state: UiState, openSettings: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Logo()
-            Text(state.user.ifEmpty { "OpenMCX" }, color = Mcx.Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+            // Text(state.user.ifEmpty { "OpenMCX" }, color = Mcx.Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+            Text(
+                text = "SLC Innovation · ${state.user.ifEmpty { "OpenMCX" }}",
+                color = Mcx.Ink,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+                modifier = Modifier.weight(1f)
+            )
             // Settings, left of the login status.
             IconButton(onClick = openSettings, modifier = Modifier.size(36.dp).testTag(Tags.SETTINGS).semantics { contentDescription = "Settings" }) {
                 GearIcon(Mcx.Ink, 22.dp)
@@ -427,7 +434,7 @@ private fun Logo() {
     with(LocalDensity.current) {
         Column(Modifier.size(49.dp).background(Mcx.Brand, RoundedCornerShape(13.dp)),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Text("open", color = ink, fontSize = 11.5.dp.toSp(), lineHeight = 13.dp.toSp())
+            Text("Airbus", color = ink, fontSize = 11.5.dp.toSp(), lineHeight = 13.dp.toSp())
             Text("MCX", color = ink, fontSize = 15.8.dp.toSp(), lineHeight = 17.3.dp.toSp(), fontWeight = FontWeight.Bold)
         }
     }
