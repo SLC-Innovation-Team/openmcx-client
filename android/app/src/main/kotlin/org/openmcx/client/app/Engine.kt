@@ -12,6 +12,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +69,11 @@ object Engine {
         Log.e(TAG, "uncaught", e)
         log.add("error: ${e.javaClass.simpleName}: ${e.message}")
     })
+
+    private val _operatingMode = MutableStateFlow(OperatingMode.ON_NETWORK)
+    val operatingMode: StateFlow<OperatingMode> = _operatingMode
+    /** Observers and helpers belonging to the current connected engine, cancelled on every stop. */
+    private var sessionJob: Job? = null
 
     /** Which MC service users have a TrK or InK in the Keystore ("trk", "ink"): shown, never the keys. */
     @Volatile var transportKeySummary: Map<String, List<String>> = emptyMap()
@@ -168,6 +174,14 @@ object Engine {
 
     @Synchronized
     fun start(context: Context): McxClient? {
+        val mode = OperatingModeStore(context).read()
+        _operatingMode.value = mode
+        if (mode == OperatingMode.OFF_NETWORK) {
+            // This branch must precede all provisioning, TLS and McxClient initialisation.
+            if (client != null || sessionJob != null) stop()
+            log.add("off-network startup: connected MCX engine disabled (J1; calls not implemented)")
+            return null
+        }
         client?.let { return it }
         val provisioning = Provisioning(context)
         if (!provisioning.present) { log.add("not provisioned"); return null }
@@ -176,6 +190,9 @@ object Engine {
             provisioning.serverAddress != null)
         appContext = context.applicationContext
         val ssl = provisioning.sslContext()
+        sessionJob?.cancel()
+        val sessionScope = CoroutineScope(scope.coroutineContext +
+            SupervisorJob(scope.coroutineContext[Job]).also { sessionJob = it })
         val trace = File(context.filesDir, "sip-trace.log").also { traceFile = it }
         log.tracer = { direction, message ->
             runCatching { trace.appendText("----- ${java.time.Instant.now()} $direction\n$message\n") }
@@ -190,7 +207,7 @@ object Engine {
         // TS 24.482 annex A.2.1.2: with a home HTTP proxy, the CMS, GMS and MCData requests go through it; the IdMS's
         // stays direct, and the KMS's too unless security.kms_via_proxy.
         config.httpProxy?.let { log.add("HTTP proxy: $it") }
-        val c = McxClient(scope, config, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy),
+        val c = McxClient(sessionScope, config, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy),
             SocketConnector(config.sip.transport, ssl, endpoints = endpoints),
             log, browser = customTabBrowser(context.applicationContext), knownAliases = known,
             idmsHttp = SocketHttpClient(provisioning.idmsSslContext(), endpoints),
@@ -202,7 +219,7 @@ object Engine {
         transportKeySummary = provisioning.transportKeySummary()
         if (transportKeySummary.isNotEmpty()) log.add("transport keys: " + transportKeySummary.entries.joinToString { "${it.key} ${it.value.sorted()}" })
         client = c
-        scope.launch { c.aliases.collect { settings.edit().putString(aliasKey, it.available.joinToString("\n")).apply() } }
+        sessionScope.launch { c.aliases.collect { settings.edit().putString(aliasKey, it.available.joinToString("\n")).apply() } }
         val store = HistoryStore(context).also { history = it }
         val notify = Notifications(context).also { notifications = it }
         // Debug builds keep received speech as files for the lab checks; on a real phone (not a redroid
@@ -215,7 +232,7 @@ object Engine {
             prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             if (prefs?.getBoolean(RING_FIRST, false) == true) service.answerMode = "manual"
             forwardTarget.value = prefs?.getString(FORWARD_TARGET, null)
-            val bridge = TelecomBridge(context, scope, service).also { telecom = it }
+            val bridge = TelecomBridge(context, sessionScope, service).also { telecom = it }
             // TS 24.379 §11.1.5.2.2, §11.1.7.2.2 1): the requests the user is told of, and the outcomes of the user's own.
             service.services.listener = { record -> notify.callService(record) }
             service.listener = object : CallListener {
@@ -242,7 +259,7 @@ object Engine {
             mcptt = service
             c.handlers += service
             // TS 24.379 §8: the pre-established session the user asked for is made again on each new MCPTT authorisation.
-            scope.launch {
+            sessionScope.launch {
                 c.status.map { it.mcptt.authorisations }.distinctUntilChanged().collect { n ->
                     if (n > 0) runCatching { service.preSession.resume() }
                 }
@@ -264,7 +281,7 @@ object Engine {
             mcdata = service
             c.handlers += service
             // The media plane: the phone connects to the server's MSRP stream (it never listens), TLS with the flow's keys.
-            val media = org.openmcx.client.mcdata.McdataMediaService(scope, org.openmcx.client.mcdata.ClientMediaPeer(c), service,
+            val media = org.openmcx.client.mcdata.McdataMediaService(sessionScope, org.openmcx.client.mcdata.ClientMediaPeer(c), service,
                 org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints))
             media.fileDirectory = File(AttachmentFiles.fdDirectory(context), "media")
             // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
@@ -285,14 +302,14 @@ object Engine {
             media.alertLocation = { lastPosition() ?: runCatching { currentLocation(context, 2_000) }.getOrNull() }
             // TS 24.282 §18.3: the pre-established session the user asked for is made again once MCData is authorised
             // on a new registration (kept by a target refresh when the participating function still has it).
-            scope.launch {
+            sessionScope.launch {
                 c.status.map { it.mcdata.authorisations }.distinctUntilChanged().collect { n ->
                     if (n > 0) runCatching { media.preSession.resume() }
                 }
             }
             // Ahead of MCPTT, which would take any INVITE it does not recognise.
             c.handlers.add(0, media)
-            val files = FdService(scope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
+            val files = FdService(sessionScope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
                 AttachmentFiles.fdDirectory(context), AttachmentStore(context))
             files.onOffer = { record ->
                 store.put(fileEntry(record))
@@ -301,7 +318,7 @@ object Engine {
             fd = files
             c.handlers += files
             // IP connectivity, enhanced status, the message store (TS 24.282 §20, §14, §21).
-            McdataExtras.start(c, scope, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy))
+            McdataExtras.start(c, sessionScope, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy))
         }
         config.mcvideo?.let {
             val devices = AndroidVideo(context.applicationContext).also { v -> video = v }
@@ -337,7 +354,7 @@ object Engine {
         }
         services.forEach { c.handlers.add(0, it); it.start() }
         locations = services
-        deviceLocation = org.openmcx.client.app.location.DeviceLocation(context.applicationContext, scope, { locations }) { p -> c.locationRules.position(p) }.also { it.start() }
+        deviceLocation = org.openmcx.client.app.location.DeviceLocation(context.applicationContext, sessionScope, { locations }) { p -> c.locationRules.position(p) }.also { it.start() }
         // Emergency alerts, ahead of the services too.
         val alertListener = object : org.openmcx.client.alert.AlertListener {
             override fun alert(alert: org.openmcx.client.alert.EmergencyAlert, active: Boolean) = alertsChanged()
@@ -420,16 +437,42 @@ object Engine {
         return restart(context)
     }
 
-    /** Stop the engine and start it again from the (new) provisioning. */
+    /** Change mode manually, retaining provisioning. Automatic failover is a later increment. */
     @Synchronized
-    fun restart(context: Context): McxClient? {
+    fun setOperatingMode(context: Context, mode: OperatingMode) {
+        if (mode == operatingMode.value && mode == OperatingModeStore(context).read()) return
+        check(mcptt?.calls?.value?.none { it.state != "released" } != false && mcvideo?.active == null) {
+            "End the current voice or video call before changing mode"
+        }
+        OperatingModeStore(context).write(mode)
+        restart(context)
+        log.add("operating mode: ${mode.value}")
+    }
+
+    /** Stop runtime resources only. The imported profile, certificates and keys stay on the device. */
+    @Synchronized
+    fun stop() {
         client?.stop()
+        sessionJob?.cancel(); sessionJob = null
         deviceLocation?.stop(); deviceLocation = null; locations = emptyList()
         alertHandlers = emptyList(); alerts = null; notifications?.emergencyAlerts(emptyList())
         McdataExtras.stop()
         client = null; mcptt = null; mcdata = null; fd = null; mcvideo = null; video = null; telecom = null; fileAudio = null
         _inVideoCall.value = false
+        _inCall.value = false
+        selectedGroup.value = null
+        callFailure.value = null; videoFailure.value = null; alertResult.value = null
+        transportKeySummary = emptyMap()
+        appContext = null
+        signalledCalls.clear()
+        clearAttachment()
         history?.close(); history = null
+    }
+
+    /** Restart in the saved operating mode; off-network never loads the connected provisioning. */
+    @Synchronized
+    fun restart(context: Context): McxClient? {
+        stop()
         return start(context)
     }
 

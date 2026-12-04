@@ -47,7 +47,8 @@ class McxService : LifecycleService() {
             types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         }
         if (inCall || inVideoCall) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-        val microphone = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val microphone = (OperatingModeStore(this).read() == OperatingMode.ON_NETWORK || inCall || inVideoCall) &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
         // A hidden call (ambient listening or viewing, the listened-to or viewed-to user) shows no call in the notification.
         val shown = (inCall && Engine.mcptt?.active?.let { !it.hidden } == true) || (inVideoCall && Engine.mcvideo?.active?.hidden != true)
         if (microphone && runCatching {
@@ -63,7 +64,24 @@ class McxService : LifecycleService() {
         foreground(inCall = false)
         runCatching { Engine.start(applicationContext) }.onFailure { Engine.log.add("engine start failed: ${it.message}") }
         if (watchingCalls == null) watchingCalls = lifecycleScope.launch {
-            kotlinx.coroutines.flow.combine(Engine.inCall, Engine.inVideoCall) { a, v -> a to v }.collect { (a, v) -> foreground(a, v) }
+            kotlinx.coroutines.flow.combine(Engine.inCall, Engine.inVideoCall, Engine.operatingMode) { a, v, mode -> Triple(a, v, mode) }
+                .collect { (a, v, mode) ->
+                    followMode(mode)
+                    foreground(a, v)
+                }
+        }
+        followMode(Engine.operatingMode.value)
+        if (control == null && BuildConfig.DEBUG) {
+            control = lifecycleScope.launch { DebugControl(this@McxService).serve() }
+        }
+        return START_STICKY
+    }
+
+    /** The sticky service and boot receiver both obey the saved choice through Engine.start. */
+    private fun followMode(mode: OperatingMode) {
+        if (mode == OperatingMode.OFF_NETWORK) {
+            releaseConnectedResources()
+            return
         }
         if (network == null) network = watchNetwork()
         if (mcxNetwork == null) mcxNetwork = watchMcxNetwork()
@@ -75,10 +93,6 @@ class McxService : LifecycleService() {
                 .apply { setReferenceCounted(false); acquire() }
         }.onFailure { Engine.log.add("wifi lock: ${it.message}") }.getOrNull()
         KeepaliveAlarm.schedule(applicationContext)
-        if (control == null && BuildConfig.DEBUG) {
-            control = lifecycleScope.launch { DebugControl(this@McxService).serve() }
-        }
-        return START_STICKY
     }
 
     /**
@@ -131,11 +145,18 @@ class McxService : LifecycleService() {
         callback
     }.onFailure { Engine.log.add("MCX network watch: ${it.message}") }.getOrNull()
 
-    override fun onDestroy() {
+    private fun releaseConnectedResources() {
         network?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        network = null
         mcxNetwork?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        mcxNetwork = null
         wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
         KeepaliveAlarm.cancel(applicationContext)
+    }
+
+    override fun onDestroy() {
+        releaseConnectedResources()
         super.onDestroy()
     }
 
@@ -147,6 +168,7 @@ class McxService : LifecycleService() {
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setContentTitle(getString(if (inCall) R.string.notification_in_call else R.string.notification_service))
+            .setContentText(if (OperatingModeStore(this).read() == OperatingMode.OFF_NETWORK) "Off-network (J1: startup only)" else null)
             .setContentIntent(android.app.PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
                 android.app.PendingIntent.FLAG_IMMUTABLE))
             .setOngoing(true)

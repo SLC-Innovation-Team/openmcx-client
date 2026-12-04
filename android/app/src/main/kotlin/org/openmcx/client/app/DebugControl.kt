@@ -74,7 +74,14 @@ class DebugControl(private val context: Context) {
         }
     }
 
-    private suspend fun execute(cmd: String, args: List<String>): Any = when (cmd) {
+    private suspend fun execute(cmd: String, args: List<String>): Any {
+        check(Engine.operatingMode.value == OperatingMode.ON_NETWORK || cmd in setOf("ping", "status")) {
+            "Command $cmd is unavailable in off-network startup mode (J1)"
+        }
+        return executeCommand(cmd, args)
+    }
+
+    private suspend fun executeCommand(cmd: String, args: List<String>): Any = when (cmd) {
         "ping" -> "pong"
         "sip-probe" -> sipProbe()
         "resolve" -> JSONArray(InetAddress.getAllByName(args.single()).map { it.hostAddress })
@@ -1055,6 +1062,10 @@ class DebugControl(private val context: Context) {
     }
 
     private fun status(): JSONObject {
+        if (Engine.operatingMode.value == OperatingMode.OFF_NETWORK) return JSONObject()
+            .put("operating_mode", OperatingMode.OFF_NETWORK.value).put("phase", "off-network")
+            .put("registered", Engine.client?.status?.value?.registered ?: false)
+            .put("connected_engine", Engine.client != null).put("pid", android.os.Process.myPid())
         val network = NetworkStatus.current.value?.json() ?: JSONObject.NULL
         val access = org.openmcx.client.app.security.AccessDecision.json(Engine.client?.imsAka)
         val client = Engine.client ?: return JSONObject().put("phase", "not-started").put("network", network).put("sip_access", access)
@@ -1062,7 +1073,8 @@ class DebugControl(private val context: Context) {
         fun service(state: org.openmcx.client.client.ServiceState) =
             JSONObject().put("authorised", state.authorised).put("affiliations", JSONObject(state.affiliations))
                 .put("refused", state.refused ?: JSONObject.NULL).put("next_retry_at", state.nextRetryAt ?: JSONObject.NULL)
-        return JSONObject().put("phase", s.phase).put("registered", s.registered).put("limited_service", s.limitedService)
+        return JSONObject().put("operating_mode", OperatingMode.ON_NETWORK.value)
+            .put("phase", s.phase).put("registered", s.registered).put("limited_service", s.limitedService)
             .put("user", client.config.sip.publicUserId)
             .put("mcptt", service(s.mcptt)).put("mcdata", service(s.mcdata)).put("mcvideo", service(s.mcvideo))
             .put("token_expires_at", s.tokenExpiresAt).put("token_refreshes", s.tokenRefreshes).put("password_logins", s.passwordLogins)

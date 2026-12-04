@@ -107,6 +107,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.openmcx.client.mcptt.CallType
+import org.openmcx.client.app.OperatingMode
 import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
@@ -253,6 +254,10 @@ fun McxApp(state: UiState, actions: UiActions, initialTab: Int = 0) {
     Scaffold(topBar = { StatusBar(state) { settings = true } }) { padding ->
         state.videoCall?.let { Box(Modifier.padding(padding).fillMaxSize()) { VideoCallScreen(it, actions) }; return@Scaffold }
         if (settings) { Box(Modifier.padding(padding).fillMaxSize()) { SettingsScreen(state, actions) { settings = false } }; return@Scaffold }
+        if (state.operatingMode == OperatingMode.OFF_NETWORK) {
+            OffNetworkScreen(state, Modifier.padding(padding).fillMaxSize())
+            return@Scaffold
+        }
         Column(Modifier.padding(padding).fillMaxSize()) {
             // Other people's emergency alerts, above everything else, once each whatever services they came through.
             state.receivedAlerts.forEach { alert ->
@@ -363,6 +368,21 @@ private fun StatusBar(state: UiState, openSettings: () -> Unit) {
     }
 }
 
+/** J1 proves independent startup only. Do not expose connected calls or pretend that a direct call is ready. */
+@Composable
+private fun OffNetworkScreen(state: UiState, modifier: Modifier = Modifier) {
+    Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Off-network startup", style = MaterialTheme.typography.titleLarge)
+        Text("The connected MCX engine is stopped. No server connection is required.")
+        Text("J1: direct voice, data and video calls are not available yet.", color = Mcx.Muted)
+        Text("Your connected MCX profile is retained. Use Settings to return to Connected mode.", color = Mcx.Muted)
+        Text("Events", style = MaterialTheme.typography.titleMedium)
+        LazyColumn(Modifier.weight(1f)) {
+            items(state.events) { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 3.dp)) }
+        }
+    }
+}
+
 /** A gear: a toothed ring with a hole. */
 @Composable
 private fun GearIcon(colour: Color, size: Dp) = Canvas(Modifier.size(size)) {
@@ -386,6 +406,24 @@ private fun SettingsScreen(state: UiState, actions: UiActions, close: () -> Unit
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 TextButton(onClick = close, modifier = Modifier.testTag(Tags.SETTINGS_BACK)) { Text("‹ Back") }
                 Text("Settings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+            Section("Operating mode")
+            val canChangeMode = state.call == null && state.incoming == null && state.videoCall == null
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OperatingMode.entries.forEach { mode ->
+                    OutlinedButton(onClick = { actions.setOperatingMode(mode) },
+                        enabled = canChangeMode && state.operatingMode != mode,
+                        modifier = Modifier.weight(1f).testTag("operating-mode-${mode.value}")) {
+                        Text(mode.label)
+                    }
+                }
+            }
+            Text("Selected: ${state.operatingMode.label}", style = MaterialTheme.typography.bodySmall)
+            if (!canChangeMode) Text("End the current call before changing mode.", color = Mcx.Muted)
+            if (state.operatingMode == OperatingMode.OFF_NETWORK) {
+                Text("J1: off-network startup only. Direct calls will follow. Your connected MCX profile is retained.",
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 12.dp))
+                return@item
             }
             Section("Calls")
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

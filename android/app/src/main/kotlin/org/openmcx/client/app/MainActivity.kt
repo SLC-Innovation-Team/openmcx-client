@@ -92,6 +92,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private val actions = object : UiActions by EngineActions {
+        override fun setOperatingMode(mode: OperatingMode) {
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) { runCatching { Engine.setOperatingMode(applicationContext, mode) } }
+                result.onSuccess { McxService.start(this@MainActivity) }
+                val message = result.fold({ "Operating mode: ${mode.label}" }, { it.message ?: "Mode not changed" })
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+
         override fun videoCall(target: String, transmissionControl: Boolean) {
             if (checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 pendingVideoTarget = target to transmissionControl

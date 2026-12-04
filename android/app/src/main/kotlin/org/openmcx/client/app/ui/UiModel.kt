@@ -9,6 +9,7 @@ import org.openmcx.client.body.McService
 
 import kotlinx.coroutines.launch
 import org.openmcx.client.app.Engine
+import org.openmcx.client.app.OperatingMode
 import org.openmcx.client.app.alert.AlertCenter
 import org.openmcx.client.app.attachments.AttachmentFiles
 import org.openmcx.client.app.attachments.AttachmentKind
@@ -269,6 +270,7 @@ data class UiState(
     val serviceNote: String? = null,
     /** The forwarding target the Forward action offers first (Settings). */
     val forwardTarget: String? = null,
+    val operatingMode: OperatingMode = OperatingMode.ON_NETWORK,
 ) {
     fun fileLimit(target: String, group: Boolean): Long? = fileLimits[if (group) target else ONE_TO_ONE]
 
@@ -277,6 +279,7 @@ data class UiState(
 
 /** What the screens can ask for. */
 interface UiActions {
+    fun setOperatingMode(mode: OperatingMode) {}
     /** TS 24.282 §9.2.4: open an SDS session with [target], send in it, end it. */
     fun openSession(target: String, group: Boolean) {}
     fun sessionSend(text: String) {}
@@ -439,6 +442,12 @@ fun String.short(): String = removePrefix("sip:").substringBefore('@').removeSuf
 
 /** A snapshot of the engine for the screens. */
 fun snapshot(batteryExempt: Boolean = true): UiState {
+    if (Engine.operatingMode.value == OperatingMode.OFF_NETWORK) return UiState(
+        operatingMode = OperatingMode.OFF_NETWORK,
+        phase = "off-network",
+        events = Engine.log.last(30).reversed(),
+        batteryExempt = batteryExempt,
+    )
     val network = (org.openmcx.client.app.NetworkStatus.current.value?.rows() ?: emptyList()) +
         org.openmcx.client.app.security.AccessDecision.rows(Engine.client?.imsAka, Engine.client?.sipConnectionSecurity) +
         // Whether pre-provisioned keys for the key management server are in the Keystore: their presence only.

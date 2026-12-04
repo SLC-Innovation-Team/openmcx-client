@@ -23,6 +23,10 @@ object KeepaliveAlarm {
     const val INTERVAL_MS = 5 * 60_000L
 
     fun schedule(context: Context) {
+        if (OperatingModeStore(context).read() == OperatingMode.OFF_NETWORK) {
+            cancel(context)
+            return
+        }
         val alarms = context.getSystemService(AlarmManager::class.java)
         // Inexact and allowed while idle: needs no exact-alarm permission, and Doze still runs it.
         alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + INTERVAL_MS, pending(context))
@@ -38,6 +42,10 @@ object KeepaliveAlarm {
 /** Runs one keepalive under a short wake lock, then schedules the next alarm. */
 class KeepaliveReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (OperatingModeStore(context).read() == OperatingMode.OFF_NETWORK) {
+            KeepaliveAlarm.cancel(context)
+            return
+        }
         val result = goAsync()
         val lock = context.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "openmcx:keepalive").apply { acquire(20_000) }
