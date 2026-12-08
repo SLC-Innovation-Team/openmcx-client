@@ -55,6 +55,7 @@ import org.openmcx.client.mcvideo.VideoCall
 import org.openmcx.client.mcvideo.VideoCallListener
 import org.openmcx.client.sip.SocketConnector
 import java.io.File
+import org.openmcx.client.offnetwork.OffNetworkProfile
 
 /**
  * The process-wide protocol engine: one [McxClient] built from the provisioning bundle,
@@ -72,6 +73,17 @@ object Engine {
 
     private val _operatingMode = MutableStateFlow(OperatingMode.ON_NETWORK)
     val operatingMode: StateFlow<OperatingMode> = _operatingMode
+        /** Local profile and any error encountered while loading it. */
+    data class OffNetworkProfileState(
+        val profile: OffNetworkProfile? = null,
+        val error: String? = null,
+    )
+
+    private val _offNetworkProfileState =
+        MutableStateFlow(OffNetworkProfileState())
+
+    val offNetworkProfileState: StateFlow<OffNetworkProfileState> =
+        _offNetworkProfileState
     /** Observers and helpers belonging to the current connected engine, cancelled on every stop. */
     private var sessionJob: Job? = null
 
@@ -176,12 +188,29 @@ object Engine {
     fun start(context: Context): McxClient? {
         val mode = OperatingModeStore(context).read()
         _operatingMode.value = mode
-        if (mode == OperatingMode.OFF_NETWORK) {
+                if (mode == OperatingMode.OFF_NETWORK) {
             // This branch must precede all provisioning, TLS and McxClient initialisation.
             if (client != null || sessionJob != null) stop()
+
+            val state = try {
+                OffNetworkProfileState(
+                    profile = OffNetworkProfileStore(context).read(),
+                )
+            } catch (e: Exception) {
+                OffNetworkProfileState(
+                    error = "Could not load off-network profile: " +
+                        (e.message ?: e.javaClass.simpleName),
+                )
+            }
+
+            _offNetworkProfileState.value = state
+            state.error?.let { log.add(it) }
+
             log.add("off-network startup: connected MCX engine disabled (J1; calls not implemented)")
             return null
         }
+
+        _offNetworkProfileState.value = OffNetworkProfileState()
         client?.let { return it }
         val provisioning = Provisioning(context)
         if (!provisioning.present) { log.add("not provisioned"); return null }
@@ -437,6 +466,21 @@ object Engine {
         return restart(context)
     }
 
+    /** Save and publish the local profile. Call off the UI thread. */
+    @Synchronized
+    fun setOffNetworkProfile(context: Context, profile: OffNetworkProfile) {
+        check(operatingMode.value == OperatingMode.OFF_NETWORK) {
+            "Select Off-network mode before changing the local profile"
+        }
+
+        OffNetworkProfileStore(context).write(profile)
+
+        _offNetworkProfileState.value = OffNetworkProfileState(
+            profile = profile,
+        )
+        log.add("off-network local profile saved")
+    }
+
     /** Change mode manually, retaining provisioning. Automatic failover is a later increment. */
     @Synchronized
     fun setOperatingMode(context: Context, mode: OperatingMode) {
@@ -461,6 +505,7 @@ object Engine {
         _inVideoCall.value = false
         _inCall.value = false
         selectedGroup.value = null
+        _offNetworkProfileState.value = OffNetworkProfileState()
         callFailure.value = null; videoFailure.value = null; alertResult.value = null
         transportKeySummary = emptyMap()
         appContext = null

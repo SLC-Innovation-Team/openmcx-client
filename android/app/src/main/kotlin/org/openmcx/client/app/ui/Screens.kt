@@ -371,14 +371,59 @@ private fun StatusBar(state: UiState, openSettings: () -> Unit) {
 /** J1 proves independent startup only. Do not expose connected calls or pretend that a direct call is ready. */
 @Composable
 private fun OffNetworkScreen(state: UiState, modifier: Modifier = Modifier) {
-    Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Text("Off-network startup", style = MaterialTheme.typography.titleLarge)
         Text("The connected MCX engine is stopped. No server connection is required.")
-        Text("J1: direct voice, data and video calls are not available yet.", color = Mcx.Muted)
-        Text("Your connected MCX profile is retained. Use Settings to return to Connected mode.", color = Mcx.Muted)
+
+        Text("Local profile", style = MaterialTheme.typography.titleMedium)
+
+        val profile = state.offNetworkProfile
+        val error = state.offNetworkProfileError
+
+        when {
+            error != null -> {
+                Text(error, color = Mcx.Stop)
+            }
+
+            profile == null -> {
+                Text("No local profile configured.", color = Mcx.Muted)
+            }
+
+            else -> {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Identity: ${profile.identity.displayName} " +
+                            "(${profile.identity.id})"
+                    )
+                    Text(
+                        "Group: ${profile.group.displayName} " +
+                            "(${profile.group.id})"
+                    )
+                }
+            }
+        }
+
+        Text(
+            "J1: direct voice, data and video calls are not available yet.",
+            color = Mcx.Muted,
+        )
+        Text(
+            "Your connected MCX profile is retained. Use Settings to return to Connected mode.",
+            color = Mcx.Muted,
+        )
         Text("Events", style = MaterialTheme.typography.titleMedium)
+
         LazyColumn(Modifier.weight(1f)) {
-            items(state.events) { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 3.dp)) }
+            items(state.events) {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(vertical = 3.dp),
+                )
+            }
         }
     }
 }
@@ -421,8 +466,22 @@ private fun SettingsScreen(state: UiState, actions: UiActions, close: () -> Unit
             Text("Selected: ${state.operatingMode.label}", style = MaterialTheme.typography.bodySmall)
             if (!canChangeMode) Text("End the current call before changing mode.", color = Mcx.Muted)
             if (state.operatingMode == OperatingMode.OFF_NETWORK) {
-                Text("J1: off-network startup only. Direct calls will follow. Your connected MCX profile is retained.",
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 12.dp))
+                Section("Local profile")
+
+                state.offNetworkProfileError?.let {
+                    Text(it, color = Mcx.Stop)
+                }
+
+                OffNetworkProfileEditor(
+                    profile = state.offNetworkProfile,
+                    onSave = actions::setOffNetworkProfile,
+                )
+
+                Text(
+                    "Direct calls will follow. Your connected MCX profile is retained.",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
                 return@item
             }
             Section("Calls")

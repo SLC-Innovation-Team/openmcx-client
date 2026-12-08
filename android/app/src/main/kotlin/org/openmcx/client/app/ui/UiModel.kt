@@ -25,6 +25,8 @@ import org.openmcx.client.mcptt.FloorState
 import org.openmcx.client.mcvideo.TxState
 import java.util.UUID
 
+import org.openmcx.client.offnetwork.OffNetworkProfile
+
 /**
  * A group of the Call tab: its affiliation status as the server notified it (TS 24.379 §9.2.1.3: "affiliated",
  * "affiliating", "deaffiliating", or null when not listed); [kind] "base" for a group affiliated at start-up,
@@ -271,6 +273,8 @@ data class UiState(
     /** The forwarding target the Forward action offers first (Settings). */
     val forwardTarget: String? = null,
     val operatingMode: OperatingMode = OperatingMode.ON_NETWORK,
+    val offNetworkProfile: OffNetworkProfile? = null,
+    val offNetworkProfileError: String? = null,
 ) {
     fun fileLimit(target: String, group: Boolean): Long? = fileLimits[if (group) target else ONE_TO_ONE]
 
@@ -280,6 +284,7 @@ data class UiState(
 /** What the screens can ask for. */
 interface UiActions {
     fun setOperatingMode(mode: OperatingMode) {}
+    fun setOffNetworkProfile(profile: OffNetworkProfile) {}
     /** TS 24.282 §9.2.4: open an SDS session with [target], send in it, end it. */
     fun openSession(target: String, group: Boolean) {}
     fun sessionSend(text: String) {}
@@ -442,12 +447,19 @@ fun String.short(): String = removePrefix("sip:").substringBefore('@').removeSuf
 
 /** A snapshot of the engine for the screens. */
 fun snapshot(batteryExempt: Boolean = true): UiState {
-    if (Engine.operatingMode.value == OperatingMode.OFF_NETWORK) return UiState(
-        operatingMode = OperatingMode.OFF_NETWORK,
-        phase = "off-network",
-        events = Engine.log.last(30).reversed(),
-        batteryExempt = batteryExempt,
-    )
+    if (Engine.operatingMode.value == OperatingMode.OFF_NETWORK) {
+        val local = Engine.offNetworkProfileState.value
+
+        return UiState(
+            operatingMode = OperatingMode.OFF_NETWORK,
+            phase = "off-network",
+            user = local.profile?.identity?.displayName.orEmpty(),
+            offNetworkProfile = local.profile,
+            offNetworkProfileError = local.error,
+            events = Engine.log.last(30).reversed(),
+            batteryExempt = batteryExempt,
+        )
+    }
     val network = (org.openmcx.client.app.NetworkStatus.current.value?.rows() ?: emptyList()) +
         org.openmcx.client.app.security.AccessDecision.rows(Engine.client?.imsAka, Engine.client?.sipConnectionSecurity) +
         // Whether pre-provisioned keys for the key management server are in the Keystore: their presence only.

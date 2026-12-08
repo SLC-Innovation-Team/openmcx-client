@@ -38,6 +38,8 @@ import org.openmcx.client.app.ui.UiActions
 import org.openmcx.client.app.ui.UiState
 import org.openmcx.client.app.ui.snapshot
 
+import org.openmcx.client.offnetwork.OffNetworkProfile
+
 class MainActivity : ComponentActivity() {
     private var state by mutableStateOf(UiState())
 
@@ -92,6 +94,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private val actions = object : UiActions by EngineActions {
+        override fun setOffNetworkProfile(profile: OffNetworkProfile) {
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        Engine.setOffNetworkProfile(applicationContext, profile)
+                    }
+                }
+
+                val message = result.fold(
+                    onSuccess = { "Local profile saved" },
+                    onFailure = { it.message ?: "Local profile not saved" },
+                )
+
+                Toast.makeText(
+                    this@MainActivity,
+                    message,
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
         override fun setOperatingMode(mode: OperatingMode) {
             lifecycleScope.launch {
                 val result = withContext(Dispatchers.IO) { runCatching { Engine.setOperatingMode(applicationContext, mode) } }

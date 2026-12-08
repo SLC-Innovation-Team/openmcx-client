@@ -1,4 +1,4 @@
-# J1: explicit off-network startup
+# J1: off-network startup and local profile
 
 This increment adds **Settings > Operating mode > Connected / Off-network**. The
 choice is saved in separate Android preferences. Existing installations default
@@ -54,9 +54,65 @@ Run the repository's existing connected regression scenarios before merging.
 Cold-start, device-reboot and actual network-regression results must be recorded
 separately from compilation and unit-test results.
 
+## Local identity and group profile
+
+In Off-network mode, Settings provides a local profile editor with four fields:
+identity ID, identity name, group ID and group name. The off-network screen
+shows the saved identity and group.
+
+These are application-defined prototype identifiers. They do not establish
+authenticated MCX identity or group membership.
+
+`OffNetworkProfile` in core validates the values: IDs must be non-empty and
+contain no whitespace or control characters; display names must be non-blank
+and contain no control characters.
+
+`OffNetworkProfileStore` saves the complete profile as JSON in the separate
+Android preferences `off-network-profile`, using format `openmcx-offnetwork/1`.
+Writes use synchronous `commit()` on a worker thread.
+
+Engine loads the local profile during off-network startup, before connected
+provisioning is accessed. A missing profile leaves the local state empty.
+An invalid or unsupported saved profile produces an error without preventing
+off-network startup or replacing the saved data. Saving a valid profile
+replaces that data and clears the error.
+
+Stopping Engine or returning to Connected clears the local profile from runtime
+state while retaining its saved values. Returning to Off-network reloads them.
+Connected provisioning is retained independently.
+
+### Validation of the local profile increment
+
+From the repository root:
+
+```bash
+android/tools/gradle-docker.sh :app:testDebugUnitTest --tests '*OffNetwork*Test' --console=plain
+android/tools/gradle-docker.sh :app:assembleDebug --console=plain
+```
+
+The automated tests cover profile storage and replacement, unsupported-format
+handling, separation from connected provisioning, Engine loading and saving,
+stop/start persistence, mode transitions and rejection of profile changes
+while Connected. Existing off-network startup and UI tests also pass.
+
+Manual checks completed on an Android phone on 2026-12-08:
+
+- Required fields and an ID containing a space keep Save disabled.
+- Valid values enable Save; draft values remain present while editing.
+- Saving displays confirmation and updates the off-network screen.
+- Force-stopping and reopening the application retains the mode and profile.
+- Settings reloads the four saved values.
+- Switching to Connected retains the original connected profile.
+- Switching back to Off-network restores the local profile.
+
+This validation record covers application force-stop and reopening. Device
+reboot and connected-call regression results remain to be recorded separately.
+
 ## Scope and next increment
 
-No direct voice, data or video calls, local group configuration, peer discovery,
-Wi-Fi transport, automatic failover or Qualcomm integration are implemented here.
-An explicit local identity/group profile is the next part of J1, before the J2
-media path. Wi-Fi application tests do not validate NR Sidelink Release 19.
+Direct voice, data and video calls, peer discovery, Wi-Fi transport, automatic
+failover and Qualcomm integration are not implemented yet.
+
+The next increment will introduce the local transport and group voice media
+path, using Wi-Fi for initial application testing. Wi-Fi application tests do
+not validate NR Sidelink Release 19.
