@@ -408,10 +408,6 @@ private fun OffNetworkScreen(state: UiState, modifier: Modifier = Modifier) {
         WifiDirectPanel(profile)
 
         Text(
-            "Direct voice, data and video calls are not available yet.",
-            color = Mcx.Muted,
-        )
-        Text(
             "Your connected MCX profile is retained. Use Settings to return to Connected mode.",
             color = Mcx.Muted,
         )

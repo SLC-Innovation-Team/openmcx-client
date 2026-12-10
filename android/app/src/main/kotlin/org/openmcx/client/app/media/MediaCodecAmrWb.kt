@@ -33,8 +33,13 @@ object MediaCodecAmrWb : SpeechCodecFactory {
     private abstract class Codec(encoder: Boolean, configure: (MediaCodec) -> Unit) : AutoCloseable {
         protected val codec: MediaCodec =
             (if (encoder) MediaCodec.createEncoderByType(MIME) else MediaCodec.createDecoderByType(MIME)).also {
-                configure(it)
-                it.start()
+                try {
+                    configure(it)
+                    it.start()
+                } catch (error: Exception) {
+                    it.release()
+                    throw error
+                }
             }
         private val info = MediaCodec.BufferInfo()
         private var presentationUs = 0L

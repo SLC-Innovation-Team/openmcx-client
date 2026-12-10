@@ -6,6 +6,7 @@ package org.openmcx.client.offnetwork
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,10 +87,32 @@ class OffNetworkFloorTest {
         assertEquals(State.Free, alice.state)
 
         bob.receive(take(alice, 200), 321)
-        // Lose the release datagram and allow both demo hold timers to expire.
+        // Without received RTP or Floor Release, the remote holder expires at T203.
+        assertNull(bob.onTimer(4320))
+        assertTrue(bob.state is State.Busy)
+        bob.onTimer(4321)
+        assertEquals(State.Free, bob.state)
         assertEquals(FloorType.RELEASE, alice.onTimer(30_320)?.type)
-        bob.onTimer(30_321)
         assertEquals(State.Free, alice.state)
+    }
+
+    @Test fun matchingRtpRestartsT203AndLateMediaCannotUndoRelease() {
+        val alice = OffNetworkFloor(42, "alice-off")
+        val bob = OffNetworkFloor(43, "bob-off")
+        bob.receive(take(alice), 122)
+        assertFalse(alice.receiveMedia(43, 150))
+        assertFalse(bob.receiveMedia(43, 150))
+        assertFalse(bob.receiveMedia(99, 150))
+        assertTrue(bob.receiveMedia(42, 3000))
+        assertNull(bob.onTimer(4122))
+        assertTrue(bob.state is State.Busy)
+        bob.receive(alice.release(4200)!!.onWire(), 4201)
+        assertFalse(bob.receiveMedia(42, 4240))
+        assertEquals(State.Free, bob.state)
+
+        bob.receive(take(alice, 4250), 4372)
+        assertTrue(bob.receiveMedia(42, 4373))
+        bob.onTimer(8373)
         assertEquals(State.Free, bob.state)
     }
 

@@ -12,11 +12,13 @@ import org.openmcx.client.mcptt.FloorField
 import org.openmcx.client.mcptt.FloorMessage
 import org.openmcx.client.mcptt.FloorType
 
-/** Basic off-network group floor control (TS 24.380 §7.2.3), for the signalling-only demo. */
+/** Basic off-network group floor control (TS 24.380 §7.2.3). */
 class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
     val userId: String = floorIdentity(localUserId)
     private val userIdBytes = userId.encodeToByteArray()
     private var sequence = 0
+    private var releasedSsrc: Long? = null
+    private var releasedAtMs = 0L
 
     init {
         require(ssrc in 1..0xffffffffL) { "Invalid floor SSRC" }
@@ -75,7 +77,7 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
                 request()
             }
             current.holder != null && nowMs < current.holder.expiresAtMs -> {
-                // In the signalling-only demo, keep the observed owner until release or the demo hold timeout.
+                // An observed owner retains the floor while their media is still arriving.
                 state = State.Busy(current.holder)
                 null
             }
@@ -105,11 +107,34 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
                 null
             }
             FloorType.RELEASE -> {
-                receiveRelease(message.ssrc)
+                receiveRelease(message.ssrc, nowMs)
                 null
             }
             else -> null
         }
+    }
+
+    /** Observe valid speech RTP, and return true when it belongs to the current talker. */
+    fun receiveMedia(peerSsrc: Long, nowMs: Long): Boolean {
+        if (peerSsrc == ssrc || peerSsrc == 0L ||
+            (peerSsrc == releasedSsrc && nowMs - releasedAtMs < RELEASE_REORDER_WINDOW_MS)
+        ) return false
+
+        val current = state
+        val observed = when (current) {
+            State.Free -> null
+            is State.Busy -> current.holder
+            is State.Requesting -> current.holder
+            is State.Held -> return false
+        }?.takeIf { nowMs < it.expiresAtMs }
+        if (observed != null && observed.ssrc != peerSsrc) return false
+        val holder = Holder(peerSsrc, observed?.userId, nowMs + T203_MS)
+        state = when (current) {
+            is State.Requesting -> current.copy(holder = holder)
+            is State.Busy -> State.Busy(holder, denied = observed != null && current.denied)
+            else -> State.Busy(holder)
+        }
+        return true
     }
 
     private fun receiveRequest(peerSsrc: Long, peerUserId: String, nowMs: Long): FloorMessage? {
@@ -128,7 +153,8 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
     }
 
     private fun rememberHolder(peerSsrc: Long, peerUserId: String, nowMs: Long) {
-        val holder = Holder(peerSsrc, peerUserId, nowMs + DEMO_HOLD_MS)
+        if (releasedSsrc == peerSsrc) releasedSsrc = null
+        val holder = Holder(peerSsrc, peerUserId, nowMs + T203_MS)
         when (val current = state) {
             State.Free -> state = State.Busy(holder)
             is State.Requesting -> state = current.copy(attempts = 1, retryAtMs = nowMs + T201_MS, holder = holder)
@@ -141,16 +167,19 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
         val current = state as? State.Requesting ?: return
         val holder = current.holder
         if (holder == null || holder.ssrc == peerSsrc) {
-            state = State.Busy(holder ?: Holder(peerSsrc, null, nowMs + DEMO_HOLD_MS), denied = true)
+            state = State.Busy(holder ?: Holder(peerSsrc, null, nowMs + T203_MS), denied = true)
         }
     }
 
-    private fun receiveRelease(peerSsrc: Long) {
-        when (val current = state) {
-            is State.Busy -> if (current.holder.ssrc == peerSsrc) state = State.Free
-            is State.Requesting -> if (current.holder?.ssrc == peerSsrc) state = current.copy(holder = null)
-            else -> Unit
+    private fun receiveRelease(peerSsrc: Long, nowMs: Long) {
+        val current = state
+        state = when {
+            current is State.Busy && current.holder.ssrc == peerSsrc -> State.Free
+            current is State.Requesting && current.holder?.ssrc == peerSsrc -> current.copy(holder = null)
+            else -> return
         }
+        releasedSsrc = peerSsrc
+        releasedAtMs = nowMs
     }
 
     private fun busyOrFree(holder: Holder?, nowMs: Long): State =
@@ -180,6 +209,8 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
     companion object {
         const val T201_MS = 40L
         private const val C201_LIMIT = 3
+        const val T203_MS = 4_000L
+        private const val RELEASE_REORDER_WINDOW_MS = 120L
         const val DEMO_HOLD_MS = 30_000L
 
         private fun floorIdentity(id: String): String {

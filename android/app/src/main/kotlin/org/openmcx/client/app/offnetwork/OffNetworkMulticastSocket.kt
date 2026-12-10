@@ -32,14 +32,24 @@ internal class OffNetworkMulticastSocket(
             throw error
         }
     }
+    // Keep an interface-bound sender for the session, including 50 packets/s during RTP speech.
+    private val sender = try {
+        MulticastSocket().also {
+            try {
+                it.networkInterface = network
+                it.timeToLive = 255
+            } catch (error: Exception) {
+                it.close()
+                throw error
+            }
+        }
+    } catch (error: Exception) {
+        socket.close()
+        throw error
+    }
 
     fun send(message: ByteArray) {
-        // The receive socket is bound to the multicast address. Send from an interface address.
-        MulticastSocket().use { sender ->
-            sender.networkInterface = network
-            sender.timeToLive = 255
-            sender.send(DatagramPacket(message, message.size, destination))
-        }
+        sender.send(DatagramPacket(message, message.size, destination))
     }
 
     suspend fun receive(onMessage: suspend (InetAddress, ByteArray) -> Unit) {
@@ -56,7 +66,10 @@ internal class OffNetworkMulticastSocket(
         }
     }
 
-    override fun close() = socket.close()
+    override fun close() {
+        sender.close()
+        socket.close()
+    }
 
     companion object {
         private const val MAX_DATAGRAM_BYTES = 65507 // Maximum UDP payload for IPv4 without IP options.

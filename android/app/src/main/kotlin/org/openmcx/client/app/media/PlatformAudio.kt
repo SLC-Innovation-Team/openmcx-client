@@ -31,7 +31,12 @@ object PlatformAudio : AudioDevices {
         val record = AudioRecord(if (duplex) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC,
             AmrWb.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, bytesPerFrame * 4))
         val level = SpeechLevel(maxGain = if (duplex) 16.0 else 8.0)
-        record.startRecording()
+        try {
+            record.startRecording()
+        } catch (error: Exception) {
+            record.release()
+            throw error
+        }
         return object : AudioSource {
             override fun read(frame: ShortArray): Boolean {
                 var filled = 0
@@ -62,7 +67,12 @@ object PlatformAudio : AudioDevices {
             .setBufferSizeInBytes(maxOf(min, bytesPerFrame * 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        track.play()
+        try {
+            track.play()
+        } catch (error: Exception) {
+            track.release()
+            throw error
+        }
         return object : AudioSink {
             override fun write(frame: ShortArray) { track.write(frame, 0, frame.size) }
             override fun close() {

@@ -206,7 +206,7 @@ object Engine {
             _offNetworkProfileState.value = state
             state.error?.let { log.add(it) }
 
-            log.add("off-network startup: connected MCX engine disabled (J1; calls not implemented)")
+            log.add("off-network startup: waiting for Wi-Fi Direct")
             return null
         }
 
