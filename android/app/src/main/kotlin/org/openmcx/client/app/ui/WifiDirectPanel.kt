@@ -45,6 +45,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import java.net.InetAddress
+import org.openmcx.client.app.offnetwork.WifiDirectOffNetworkTransport
 import org.openmcx.client.offnetwork.OffNetworkProfile
 
 @Composable
@@ -97,7 +98,10 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
             // A re-formed group can reuse the same interface name and address.
             key(link) {
                 WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
-                if (profile != null) MonpCallPanel(link.interfaceName, profile)
+                if (profile != null) {
+                    val transport = remember(context, link) { WifiDirectOffNetworkTransport(context, link.interfaceName) }
+                    MonpCallPanel(transport, profile)
+                }
             }
         }
         wifiDirect.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }

@@ -4,7 +4,6 @@
 
 package org.openmcx.client.app.offnetwork
 
-import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -16,10 +15,11 @@ import kotlinx.coroutines.isActive
 
 /** A UDP multicast endpoint on the selected Wi-Fi Direct interface. */
 internal class OffNetworkMulticastSocket(
-    private val network: NetworkInterface,
+    network: NetworkInterface,
     address: InetAddress,
     port: Int,
-) : Closeable {
+) : OffNetworkDatagramChannel {
+    private val ownAddresses = network.inetAddresses.toList().toSet()
     private val destination = InetSocketAddress(address, port)
     private val socket = MulticastSocket(null).also { multicast ->
         try {
@@ -48,11 +48,11 @@ internal class OffNetworkMulticastSocket(
         throw error
     }
 
-    fun send(message: ByteArray) {
+    override fun send(message: ByteArray) {
         sender.send(DatagramPacket(message, message.size, destination))
     }
 
-    suspend fun receive(onMessage: suspend (InetAddress, ByteArray) -> Unit) {
+    override suspend fun receive(onMessage: suspend (ByteArray) -> Unit) {
         val packet = DatagramPacket(ByteArray(MAX_DATAGRAM_BYTES), MAX_DATAGRAM_BYTES)
         while (currentCoroutineContext().isActive) {
             packet.length = MAX_DATAGRAM_BYTES
@@ -62,7 +62,7 @@ internal class OffNetworkMulticastSocket(
                 // Observe coroutine cancellation even when the group is idle.
                 continue
             }
-            onMessage(packet.address, packet.data.copyOf(packet.length))
+            if (packet.address !in ownAddresses) onMessage(packet.data.copyOf(packet.length))
         }
     }
 

@@ -41,7 +41,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import java.io.IOException
 import java.net.Inet4Address
-import java.net.NetworkInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -54,7 +53,8 @@ import kotlinx.coroutines.withContext
 import org.openmcx.client.app.BuildConfig
 import org.openmcx.client.app.media.MediaCodecAmrWb
 import org.openmcx.client.app.media.PlatformAudio
-import org.openmcx.client.app.offnetwork.OffNetworkMulticastSocket
+import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
+import org.openmcx.client.app.offnetwork.OffNetworkTransport
 import org.openmcx.client.mcptt.FloorCodecError
 import org.openmcx.client.mcptt.FloorMessage
 import org.openmcx.client.mcptt.McpttSdp
@@ -66,24 +66,24 @@ import org.openmcx.client.offnetwork.OffNetworkVoice
 import org.openmcx.client.sdp.SessionDescription
 
 @Composable
-internal fun OffNetworkFloorPanel(interfaceName: String, localUserId: String, call: MonpGroupCallAnnouncement) {
+internal fun OffNetworkFloorPanel(transport: OffNetworkTransport, localUserId: String, call: MonpGroupCallAnnouncement) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var session by remember(interfaceName, call, localUserId) { mutableStateOf<Channel<FloorEvent>?>(null) }
-    var state by remember(interfaceName, call, localUserId) { mutableStateOf<State>(State.Free) }
-    var error by remember(interfaceName, call, localUserId) { mutableStateOf<String?>(null) }
+    var session by remember(transport, call, localUserId) { mutableStateOf<Channel<FloorEvent>?>(null) }
+    var state by remember(transport, call, localUserId) { mutableStateOf<State>(State.Free) }
+    var error by remember(transport, call, localUserId) { mutableStateOf<String?>(null) }
     var microphoneHint by remember { mutableStateOf<String?>(null) }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         microphoneHint = if (granted) "Hold to talk again to start speaking" else "Microphone permission required"
     }
 
-    LaunchedEffect(lifecycle, interfaceName, call, localUserId) {
+    LaunchedEffect(lifecycle, transport, call, localUserId) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val events = Channel<FloorEvent>(Channel.BUFFERED)
             error = null
             try {
                 withContext(Dispatchers.IO) {
-                    runMediaSession(interfaceName, localUserId, call, events,
+                    runMediaSession(transport, localUserId, call, events,
                         onReady = { withContext(Dispatchers.Main) { session = events } },
                         onState = { next -> withContext(Dispatchers.Main) { state = next } },
                         onError = { message -> withContext(Dispatchers.Main) { error = message } },
@@ -161,7 +161,7 @@ private fun State.label(): String = when (this) {
 }
 
 private suspend fun runMediaSession(
-    interfaceName: String,
+    transport: OffNetworkTransport,
     localUserId: String,
     call: MonpGroupCallAnnouncement,
     events: Channel<FloorEvent>,
@@ -169,9 +169,6 @@ private suspend fun runMediaSession(
     onState: suspend (State) -> Unit,
     onError: suspend (String) -> Unit,
 ) {
-    val network = NetworkInterface.getByName(interfaceName)
-        ?: throw IOException("Wi-Fi Direct interface $interfaceName unavailable")
-    val ownAddresses = network.inetAddresses.toList()
     val sdp = SessionDescription.parse(call.sdp)
     val media = McpttSdp.remote(call.sdp)
     val audioStream = sdp.media.firstOrNull { it.media == "audio" && it.port != 0 }
@@ -186,8 +183,8 @@ private suspend fun runMediaSession(
     val ssrc = advertisedSsrc ?: McpttSdp.newFloorSsrc()
     val floor = OffNetworkFloor(ssrc, localUserId)
 
-    OffNetworkMulticastSocket(network, floorAddress, floorStream.port).use { control ->
-        OffNetworkMulticastSocket(network, speechAddress, media.audioPort).use { speech ->
+    transport.openGroup(floorAddress, floorStream.port).use { control ->
+        transport.openGroup(speechAddress, media.audioPort).use { speech ->
             coroutineScope {
                 val voice = OffNetworkVoice(this, PlatformAudio, MediaCodecAmrWb, media, ssrc, speech::send,
                     onCaptureEnded = { id, reason -> events.trySend(FloorEvent.CaptureEnded(id, reason)) },
@@ -195,8 +192,7 @@ private suspend fun runMediaSession(
                 )
                 try {
                     launch {
-                        control.receive { source, packet ->
-                            if (source in ownAddresses) return@receive
+                        control.receive { packet ->
                             val message = try {
                                 FloorMessage.decode(packet)
                             } catch (_: FloorCodecError) {
@@ -206,8 +202,7 @@ private suspend fun runMediaSession(
                         }
                     }
                     launch {
-                        speech.receive { source, packet ->
-                            if (source in ownAddresses) return@receive
+                        speech.receive { packet ->
                             val decoded = voice.decode(packet) ?: return@receive
                             events.send(FloorEvent.Media(decoded, SystemClock.elapsedRealtime()))
                         }
@@ -240,7 +235,7 @@ private fun multicastEndpoint(address: String?, port: Int): Inet4Address {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun runFloor(
-    socket: OffNetworkMulticastSocket,
+    channel: OffNetworkDatagramChannel,
     floor: OffNetworkFloor,
     voice: OffNetworkVoice,
     events: Channel<FloorEvent>,
@@ -281,7 +276,7 @@ private suspend fun runFloor(
         }
         val next = floor.state
         if (previous is State.Held && next !is State.Held) voice.stopCapture()
-        outgoing?.let { socket.send(it.encode()) }
+        outgoing?.let { channel.send(it.encode()) }
         if (previous !is State.Held && next is State.Held) {
             val press = pressedAtMs
             val grant = SystemClock.elapsedRealtime()
