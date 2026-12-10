@@ -368,7 +368,6 @@ private fun StatusBar(state: UiState, openSettings: () -> Unit) {
     }
 }
 
-/** J1 proves independent startup only. Do not expose connected calls or pretend that a direct call is ready. */
 @Composable
 private fun OffNetworkScreen(state: UiState, modifier: Modifier = Modifier) {
     Column(
@@ -406,8 +405,10 @@ private fun OffNetworkScreen(state: UiState, modifier: Modifier = Modifier) {
             }
         }
 
+        WifiDirectPanel(profile)
+
         Text(
-            "J1: direct voice, data and video calls are not available yet.",
+            "Direct voice, data and video calls are not available yet.",
             color = Mcx.Muted,
         )
         Text(

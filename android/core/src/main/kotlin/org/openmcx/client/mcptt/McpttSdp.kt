@@ -140,6 +140,14 @@ object McpttSdp {
         attributes = listOfNotNull(local.keyMgmt?.let { "key-mgmt" to "mikey $it" }),
     ).encode()
 
+    /** Group media description for a MONP announcement (TS 24.379 §10.2.1.1.2). */
+    fun offNetworkGroup(local: LocalMedia, multicastAddress: String, origin: Origin = Origin()): String =
+        SessionDescription(
+            origin = origin.next(local.address),
+            connection = "IN IP4 $multicastAddress/255",
+            media = listOf(audio(local, PAYLOAD_TYPE, false), floor(local, local.floorPriority, local.queueing)),
+        ).encode()
+
     /** Answer [offer]: its payload type and octet alignment, its floor priority echoed, queueing when both support it (§14.2.2). */
     fun answer(offer: RemoteMedia, local: LocalMedia, origin: Origin = Origin(), keyMgmt: String? = null): String = SessionDescription(
         origin = origin.next(local.address),
