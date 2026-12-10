@@ -82,6 +82,24 @@ class MonpBasicGroupCallTest {
         assertEquals((alice.state as State.Active).announcement, (bob.state as State.Active).announcement)
     }
 
+    @Test fun thirdPhoneJoinsTheExistingCallUsingAnotherParticipantsProbeResponse() {
+        val alice = controller("alice", seed = 41)
+        val bob = controller("bob", seed = 42)
+        val carol = controller("carol", seed = 43)
+        alice.start(0, 1000)
+        bob.receive(alice.onTimer(150, 1000)!!, 160, 1000)
+        val original = (alice.state as State.Active).announcement
+
+        val probe = carol.start(500, 1000)!!
+        bob.receive(probe, 501, 1000)
+        val replyAt = checkNotNull(bob.nextTimerAtMs)
+        val response = bob.onTimer(replyAt, 1000)!!
+        assertTrue(MonpGroupCallAnnouncement.decode(response)!!.probeResponse)
+        carol.receive(response, replyAt + 1, 1000)
+        assertNull(carol.onTimer(650, 1000))
+        listOf(alice, bob, carol).forEach { assertEquals(original, (it.state as State.Active).announcement) }
+    }
+
     @Test fun filtersOtherGroupsAndDoesNotAutoRejoinAReleasedCall() {
         val alice = controller("alice")
         val bob = controller("bob")

@@ -79,6 +79,45 @@ class OffNetworkVoiceTest {
         }
     }
 
+    @Test fun bothListenersPlayTheSameRtpIncludingTheOneJoiningMidBurst() = runBlocking {
+        val talker = OffNetworkFloor(42, "alice")
+        val listeners = listOf(OffNetworkFloor(43, "bob"), OffNetworkFloor(44, "carol"))
+        val audio = List(2) { TestAudio() }
+        val voice = audio.mapIndexed { index, devices ->
+            OffNetworkVoice(this, devices, TestCodec, media(), 43L + index, {},
+                onCaptureEnded = { _, reason -> error(reason) }, onPlayoutError = { error(it) })
+        }
+        try {
+            talker.press(0)
+            talker.onTimer(40)
+            talker.onTimer(80)
+            val taken = checkNotNull(talker.onTimer(120))
+            listeners.first().receive(taken, 125)
+            assertEquals(OffNetworkFloor.State.Free, listeners.last().state)
+
+            val payload = AmrWb.pack(listOf(FRAME), octetAligned = false)
+            repeat(2) { frame ->
+                val packet = RtpPacket(96, 7 + frame, 1000L + 320 * frame, 42, payload, marker = false).encode()
+                val arrivalMs = 200L + 20 * frame
+                for (i in listeners.indices) {
+                    val speech = checkNotNull(voice[i].decode(packet))
+                    assertTrue(listeners[i].receiveMedia(speech.ssrc, arrivalMs))
+                    voice[i].play(speech, arrivalMs)
+                }
+            }
+            withTimeout(3000) { audio.forEach { it.written.await() } }
+            val release = checkNotNull(talker.release(250))
+            listeners.forEach {
+                assertEquals(42L, (it.state as OffNetworkFloor.State.Busy).holder.ssrc)
+                it.receive(release, 255)
+                assertEquals(OffNetworkFloor.State.Free, it.state)
+            }
+            audio.forEach { assertEquals(0, it.sources.get()) }
+        } finally {
+            voice.forEach { it.close() }
+        }
+    }
+
     private fun media(octetAligned: Boolean = false) =
         RemoteMedia("239.255.24.37", 49000, 49002, 96, octetAligned, 42, null)
 

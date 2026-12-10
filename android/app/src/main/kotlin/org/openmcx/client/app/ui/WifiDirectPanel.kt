@@ -22,6 +22,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -62,35 +63,41 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
         val group = wifiDirect.group
-        if (group == null) {
-            OutlinedButton(enabled = wifiDirect.supported, onClick = {
-                if (wifiDirect.hasPermission()) wifiDirect.discover()
-                else permissions.launch(wifiDirect.requiredPermissions)
-            }) {
-                Text("Discover peers")
+        if (group != null) {
+            val role = if (group.isGroupOwner) "Group Owner" else "Client"
+            val clients = wifiDirect.connectedClientCount?.let { " · Clients: $it" }.orEmpty()
+            Text("Group formed · $role$clients")
+            group.groupOwnerAddress?.hostAddress?.let { Text("Group Owner IP: $it") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (wifiDirect.canDiscoverPeers) {
+                OutlinedButton(enabled = wifiDirect.supported, onClick = {
+                    if (wifiDirect.hasPermission()) wifiDirect.discover()
+                    else permissions.launch(wifiDirect.requiredPermissions)
+                }) {
+                    Text(if (group == null) "Discover peers" else "Invite peer")
+                }
             }
-            if (wifiDirect.peers.isNotEmpty()) {
-                LazyColumn(Modifier.heightIn(max = 144.dp)) {
-                    items(wifiDirect.peers, key = { it.deviceAddress }) { peer ->
-                        TextButton(onClick = { wifiDirect.connect(peer) }) {
-                            Text(peer.deviceName.orEmpty().ifBlank { peer.deviceAddress })
-                        }
+            if (group != null) {
+                OutlinedButton(enabled = wifiDirect.ready, onClick = wifiDirect::disconnect) {
+                    Text("Disconnect")
+                }
+            }
+        }
+        if (wifiDirect.canDiscoverPeers && wifiDirect.peers.isNotEmpty()) {
+            LazyColumn(Modifier.heightIn(max = if (group == null) 144.dp else 96.dp)) {
+                items(wifiDirect.peers, key = { it.deviceAddress }) { peer ->
+                    TextButton(onClick = { wifiDirect.connect(peer) }) {
+                        Text(peer.deviceName.orEmpty().ifBlank { peer.deviceAddress })
                     }
                 }
             }
-        } else {
-            val role = if (group.isGroupOwner) "Group Owner" else "Client"
-            Text("Group formed · $role")
-            group.groupOwnerAddress?.hostAddress?.let { Text("Group Owner IP: $it") }
-            OutlinedButton(enabled = wifiDirect.ready, onClick = wifiDirect::disconnect) {
-                Text("Disconnect")
-            }
-            wifiDirect.link?.let { link ->
-                // A re-formed group can reuse the same interface name and address.
-                key(link) {
-                    WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
-                    if (profile != null) MonpCallPanel(link.interfaceName, profile)
-                }
+        }
+        wifiDirect.link?.let { link ->
+            // A re-formed group can reuse the same interface name and address.
+            key(link) {
+                WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
+                if (profile != null) MonpCallPanel(link.interfaceName, profile)
             }
         }
         wifiDirect.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -112,6 +119,9 @@ internal class WifiDirectController(private val context: Context) {
     var peers by mutableStateOf<List<WifiP2pDevice>>(emptyList())
         private set
     var group by mutableStateOf<WifiP2pInfo?>(null)
+        private set
+    val canDiscoverPeers: Boolean get() = group?.isGroupOwner != false
+    var connectedClientCount by mutableStateOf<Int?>(null)
         private set
     var link by mutableStateOf<Link?>(null)
         private set
@@ -188,6 +198,7 @@ internal class WifiDirectController(private val context: Context) {
 
     @SuppressLint("MissingPermission") // withChannel checks the runtime permission.
     fun discover() {
+        if (!canDiscoverPeers) return
         if (!hasPermission()) {
             message = "Allow the requested permission to discover Wi-Fi Direct peers."
             return
@@ -208,9 +219,11 @@ internal class WifiDirectController(private val context: Context) {
 
     @SuppressLint("MissingPermission") // withChannel checks the runtime permission.
     fun connect(peer: WifiP2pDevice) = withChannel { wifi, activeChannel ->
+        if (!canDiscoverPeers) return@withChannel
         val config = WifiP2pConfig().apply { deviceAddress = peer.deviceAddress }
         wifi.connect(activeChannel, config, result("Connection request") {
-            if (group == null) message = "Connection requested. Accept the invitation on the other device."
+            message = if (group?.isGroupOwner == true) "Invitation requested. Accept it on the other device."
+                else "Connection requested. Accept the invitation on the other device."
         })
     }
 
@@ -223,7 +236,7 @@ internal class WifiDirectController(private val context: Context) {
     @SuppressLint("MissingPermission") // withChannel checks the runtime permission.
     private fun refreshPeers() = withChannel { wifi, activeChannel ->
         wifi.requestPeers(activeChannel) { result ->
-            if (channel === activeChannel && p2pEnabled && group == null) {
+            if (channel === activeChannel && p2pEnabled && canDiscoverPeers) {
                 peers = result.deviceList.filter { it.status == WifiP2pDevice.AVAILABLE }
             }
         }
@@ -240,12 +253,16 @@ internal class WifiDirectController(private val context: Context) {
                 return@requestConnectionInfo
             }
             group = info
-            peers = emptyList()
+            if (!info.isGroupOwner) peers = emptyList()
             wifi.requestGroupInfo(activeChannel) { details ->
                 if (channel !== activeChannel || request != groupRequest) return@requestGroupInfo
                 val interfaceName = details?.`interface`?.takeIf { it.isNotBlank() }
                 val ownerAddress = info.groupOwnerAddress
-                val waitingForPeer = info.isGroupOwner && details?.clientList?.isEmpty() == true
+                val clients = details?.clientList?.takeIf { info.isGroupOwner }
+                val membershipChanged = connectedClientCount != clients?.size
+                connectedClientCount = clients?.size
+                if (clients != null) peers = peers.filter { peer -> clients.none { it.deviceAddress == peer.deviceAddress } }
+                val waitingForPeer = clients?.isEmpty() == true
                 if (interfaceName == null || waitingForPeer) {
                     link = null
                     message = if (waitingForPeer) "Waiting for a Wi-Fi Direct peer…"
@@ -254,8 +271,12 @@ internal class WifiDirectController(private val context: Context) {
                     val current = link
                     if (current?.interfaceName != interfaceName || current.isGroupOwner != info.isGroupOwner ||
                         current.ownerAddress != ownerAddress
-                    ) link = Link(interfaceName, info.isGroupOwner, ownerAddress)
-                    message = null
+                    ) {
+                        link = Link(interfaceName, info.isGroupOwner, ownerAddress)
+                        message = null
+                    } else if (membershipChanged) {
+                        message = null
+                    }
                 }
             }
         }
@@ -263,8 +284,12 @@ internal class WifiDirectController(private val context: Context) {
 
     private fun clearGroup() {
         groupRequest++
-        if (group != null) message = "Disconnected."
+        if (group != null) {
+            message = "Disconnected."
+            peers = emptyList()
+        }
         group = null
+        connectedClientCount = null
         link = null
     }
 

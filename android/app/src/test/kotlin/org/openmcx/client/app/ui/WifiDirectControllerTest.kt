@@ -9,6 +9,9 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
@@ -86,6 +89,32 @@ class WifiDirectControllerTest {
         assertNotSame(first, checkNotNull(controller.link))
     }
 
+    @Test fun groupOwnerInvitesAThirdPhoneWithoutReplacingTheActiveLink() {
+        val bob = WifiP2pDevice().apply {
+            deviceAddress = "02:00:00:00:00:01"
+            status = WifiP2pDevice.CONNECTED
+        }
+        val carol = WifiP2pDevice().apply {
+            deviceAddress = "02:00:00:00:00:02"
+            status = WifiP2pDevice.AVAILABLE
+        }
+        showGroup(true, bob.deviceAddress)
+        val link = checkNotNull(controller.link)
+        assertEquals(1, controller.connectedClientCount)
+
+        wifi.discovered = arrayListOf(bob, carol)
+        controller.discover()
+        assertEquals(listOf(carol), controller.peers)
+        controller.connect(carol)
+        assertEquals(carol.deviceAddress, wifi.invitedAddress)
+        assertSame(link, controller.link)
+
+        showGroup(true, bob.deviceAddress, carol.deviceAddress)
+        assertSame(link, controller.link)
+        assertEquals(2, controller.connectedClientCount)
+        assertEquals(emptyList<WifiP2pDevice>(), controller.peers)
+    }
+
     private fun showGroup(groupOwner: Boolean, vararg clients: String) {
         wifi.info = WifiP2pInfo().apply {
             groupFormed = true
@@ -116,8 +145,23 @@ class WifiDirectControllerTest {
     class GroupCallbacks : ShadowWifiP2pManager() {
         var info = WifiP2pInfo()
         var groupCallback: WifiP2pManager.GroupInfoListener? = null
+        var discovered = arrayListOf<WifiP2pDevice>()
+        var invitedAddress: String? = null
 
-        @Implementation fun discoverPeers(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ActionListener) = Unit
+        @Implementation fun discoverPeers(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ActionListener) {
+            listener.onSuccess()
+        }
+
+        @Implementation fun requestPeers(channel: WifiP2pManager.Channel, listener: WifiP2pManager.PeerListListener) {
+            val devices = ReflectionHelpers.callConstructor(WifiP2pDeviceList::class.java,
+                ReflectionHelpers.ClassParameter.from(ArrayList::class.java, discovered))
+            listener.onPeersAvailable(devices)
+        }
+
+        @Implementation fun connect(channel: WifiP2pManager.Channel, config: WifiP2pConfig, listener: WifiP2pManager.ActionListener) {
+            invitedAddress = config.deviceAddress
+            listener.onSuccess()
+        }
 
         @Implementation fun requestConnectionInfo(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ConnectionInfoListener) {
             listener.onConnectionInfoAvailable(info)
