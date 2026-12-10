@@ -8,6 +8,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.InetAddresses
 import android.os.SystemClock
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -50,6 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import org.openmcx.client.app.BuildConfig
 import org.openmcx.client.app.media.MediaCodecAmrWb
 import org.openmcx.client.app.media.PlatformAudio
 import org.openmcx.client.app.offnetwork.OffNetworkMulticastSocket
@@ -119,7 +121,7 @@ internal fun OffNetworkFloorPanel(interfaceName: String, localUserId: String, ca
                 if (events != null) detectTapGestures(onPress = {
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                    } else if (events.trySend(FloorEvent.Press).isSuccess) {
+                    } else if (events.trySend(FloorEvent.Press(SystemClock.elapsedRealtime())).isSuccess) {
                         microphoneHint = null
                         error = null
                         try {
@@ -139,7 +141,7 @@ internal fun OffNetworkFloorPanel(interfaceName: String, localUserId: String, ca
 }
 
 private sealed interface FloorEvent {
-    data object Press : FloorEvent
+    data class Press(val atMs: Long) : FloorEvent
     data object Release : FloorEvent
     data object Timer : FloorEvent
     data class Packet(val message: FloorMessage) : FloorEvent
@@ -211,7 +213,9 @@ private suspend fun runMediaSession(
                         }
                     }
                     onReady()
-                    runFloor(control, floor, voice, events, onState, onError)
+                    runFloor(control, floor, voice, events, onState, onError) { message ->
+                        if (BuildConfig.DEBUG) Log.d("OpenMcxOffNetworkPtt", "call=${call.callId} ssrc=$ssrc $message")
+                    }
                 } finally {
                     withContext(NonCancellable) {
                         try {
@@ -242,7 +246,9 @@ private suspend fun runFloor(
     events: Channel<FloorEvent>,
     onState: suspend (State) -> Unit,
     onError: suspend (String) -> Unit,
+    trace: (String) -> Unit,
 ) {
+    var pressedAtMs = 0L
     while (true) {
         val event = select<FloorEvent> {
             events.onReceive { it }
@@ -253,7 +259,10 @@ private suspend fun runFloor(
         val nowMs = SystemClock.elapsedRealtime()
         val previous = floor.state
         val outgoing = when (event) {
-            FloorEvent.Press -> floor.press(nowMs)
+            is FloorEvent.Press -> floor.press(nowMs)?.also {
+                pressedAtMs = event.atMs
+                trace("press monotonicMs=$pressedAtMs")
+            }
             FloorEvent.Release -> floor.release(nowMs)
             FloorEvent.Timer -> floor.onTimer(nowMs)
             is FloorEvent.Packet -> floor.receive(event.message, nowMs)
@@ -274,8 +283,16 @@ private suspend fun runFloor(
         if (previous is State.Held && next !is State.Held) voice.stopCapture()
         outgoing?.let { socket.send(it.encode()) }
         if (previous !is State.Held && next is State.Held) {
+            val press = pressedAtMs
+            val grant = SystemClock.elapsedRealtime()
+            trace("grant monotonicMs=$grant pressToGrantMs=${grant - press}")
             voice.stopPlayout()
-            voice.startCapture()
+            voice.startCapture {
+                val sent = SystemClock.elapsedRealtime()
+                trace("first_rtp monotonicMs=$sent pressToRtpMs=${sent - press} grantToRtpMs=${sent - grant}")
+            }
+        } else if (next is State.Busy && (previous is State.Held || previous is State.Requesting)) {
+            trace("floor_busy holderSsrc=${next.holder.ssrc} denied=${next.denied}")
         }
         if (next.label() != previous.label()) onState(next)
     }

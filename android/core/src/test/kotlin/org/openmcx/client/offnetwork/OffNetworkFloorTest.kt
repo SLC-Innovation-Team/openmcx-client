@@ -76,6 +76,48 @@ class OffNetworkFloorTest {
         assertEquals(FloorType.REQUEST, alice.onTimer(201)?.type)
         assertNull(alice.onTimer(241))
         assertEquals(bob.userId, (alice.state as State.Busy).holder.userId)
+
+        alice.receive(bob.release(260)!!.onWire(), 261)
+        assertEquals(State.Free, alice.state)
+        bob.receive(take(alice, 270), 391)
+        assertTrue(alice.state is State.Held)
+        assertEquals(alice.userId, (bob.state as State.Busy).holder.userId)
+    }
+
+    @Test fun simultaneousClaimsConvergeWhenOneFloorTakenWasLost() {
+        val alice = OffNetworkFloor(42, "alice-off")
+        val bob = OffNetworkFloor(43, "bob-off")
+        // Lose the Floor Requests in both directions. Each phone first claims the floor locally.
+        val aliceTaken = take(alice)
+        val bobTaken = take(bob)
+        // Bob receives Alice's claim, but Alice misses Bob's first announcement.
+        val repeated = bob.receive(aliceTaken, 121)?.onWire()
+        assertEquals(bobTaken, repeated)
+        assertNull(bob.receive(aliceTaken, 122))
+        alice.receive(checkNotNull(repeated), 123)
+        assertEquals(bob.userId, (alice.state as State.Busy).holder.userId)
+        assertTrue(bob.state is State.Held)
+        assertTrue(alice.receiveMedia(43, 124))
+        assertFalse(bob.receiveMedia(42, 124))
+
+        alice.receive(bob.release(250)!!.onWire(), 251)
+        alice.receive(repeated, 252)
+        assertEquals(State.Free, alice.state)
+        assertFalse(alice.receiveMedia(43, 253))
+    }
+
+    @Test fun matchingRtpResetsC201DuringAPendingRequest() {
+        val alice = OffNetworkFloor(42, "alice-off")
+        val bob = OffNetworkFloor(43, "bob-off")
+        bob.receive(take(alice), 122)
+        bob.press(125)
+        assertEquals(FloorType.REQUEST, bob.onTimer(165)?.type)
+        assertEquals(FloorType.REQUEST, bob.onTimer(205)?.type)
+        assertTrue(bob.receiveMedia(42, 206))
+        bob.receive(alice.release(212)!!.onWire(), 213)
+        assertEquals(FloorType.REQUEST, bob.onTimer(245)?.type)
+        assertEquals(FloorType.REQUEST, bob.onTimer(285)?.type)
+        assertEquals(FloorType.TAKEN, bob.onTimer(325)?.type)
     }
 
     @Test fun cancellingPendingRequestPreventsLateFloorTakenAndTimeoutRecoversALostRelease() {

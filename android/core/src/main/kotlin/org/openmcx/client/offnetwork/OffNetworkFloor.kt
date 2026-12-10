@@ -18,6 +18,7 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
     private val userIdBytes = userId.encodeToByteArray()
     private var sequence = 0
     private var releasedSsrc: Long? = null
+    private var releasedTakenSequence: Int? = null
     private var releasedAtMs = 0L
 
     init {
@@ -25,12 +26,12 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
         require(userIdBytes.size in 1..255) { "Floor User ID must fit in an RTCP field" }
     }
 
-    data class Holder(val ssrc: Long, val userId: String?, val expiresAtMs: Long)
+    data class Holder(val ssrc: Long, val userId: String?, val expiresAtMs: Long, val takenSequence: Int? = null)
 
     sealed interface State {
         data object Free : State
         data class Requesting(val attempts: Int, val retryAtMs: Long, val holder: Holder?) : State
-        data class Held(val expiresAtMs: Long) : State
+        data class Held(val expiresAtMs: Long, val collisionReannounced: Boolean = false) : State
         data class Busy(val holder: Holder, val denied: Boolean = false) : State
     }
 
@@ -83,6 +84,7 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
             }
             else -> {
                 state = State.Held(nowMs + DEMO_HOLD_MS)
+                sequence = (sequence + 1) and 0xffff
                 taken()
             }
         }
@@ -98,10 +100,9 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
         val senderId = message.field(FloorField.USER_ID)?.let(::decodeUserId) ?: return null
         return when (message.type) {
             FloorType.REQUEST -> receiveRequest(message.ssrc, senderId, nowMs)
-            FloorType.TAKEN -> {
-                if (message.mediaSsrc == message.ssrc) rememberHolder(message.ssrc, senderId, nowMs)
-                null
-            }
+            FloorType.TAKEN -> if (message.mediaSsrc == message.ssrc) {
+                receiveTaken(message.ssrc, senderId, message.sequence, nowMs)
+            } else null
             FloorType.DENY -> {
                 if (senderId == userId) receiveDeny(message.ssrc, nowMs)
                 null
@@ -128,9 +129,9 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
             is State.Held -> return false
         }?.takeIf { nowMs < it.expiresAtMs }
         if (observed != null && observed.ssrc != peerSsrc) return false
-        val holder = Holder(peerSsrc, observed?.userId, nowMs + T203_MS)
+        val holder = observed?.copy(expiresAtMs = nowMs + T203_MS) ?: Holder(peerSsrc, null, nowMs + T203_MS)
         state = when (current) {
-            is State.Requesting -> current.copy(holder = holder)
+            is State.Requesting -> current.copy(attempts = 1, holder = holder)
             is State.Busy -> State.Busy(holder, denied = observed != null && current.denied)
             else -> State.Busy(holder)
         }
@@ -152,15 +153,29 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
         return null
     }
 
-    private fun rememberHolder(peerSsrc: Long, peerUserId: String, nowMs: Long) {
-        if (releasedSsrc == peerSsrc) releasedSsrc = null
-        val holder = Holder(peerSsrc, peerUserId, nowMs + T203_MS)
+    private fun receiveTaken(peerSsrc: Long, peerUserId: String, peerSequence: Int?, nowMs: Long): FloorMessage? {
+        if (releasedSsrc == peerSsrc) {
+            if (peerSequence != null && peerSequence == releasedTakenSequence &&
+                nowMs - releasedAtMs < RELEASE_REORDER_WINDOW_MS
+            ) return null
+            releasedSsrc = null
+        }
+        val holder = Holder(peerSsrc, peerUserId, nowMs + T203_MS, peerSequence)
         when (val current = state) {
             State.Free -> state = State.Busy(holder)
             is State.Requesting -> state = current.copy(attempts = 1, retryAtMs = nowMs + T201_MS, holder = holder)
-            is State.Held -> if (peerSsrc > ssrc) state = State.Busy(holder)
+            is State.Held -> {
+                if (peerSsrc > ssrc) {
+                    state = State.Busy(holder)
+                } else if (!current.collisionReannounced) {
+                    // Demo recovery for crossed claims: the lower SSRC may have missed our first announcement.
+                    state = current.copy(collisionReannounced = true)
+                    return taken()
+                }
+            }
             is State.Busy -> if (peerSsrc >= current.holder.ssrc) state = State.Busy(holder)
         }
+        return null
     }
 
     private fun receiveDeny(peerSsrc: Long, nowMs: Long) {
@@ -173,12 +188,15 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
 
     private fun receiveRelease(peerSsrc: Long, nowMs: Long) {
         val current = state
-        state = when {
-            current is State.Busy && current.holder.ssrc == peerSsrc -> State.Free
-            current is State.Requesting && current.holder?.ssrc == peerSsrc -> current.copy(holder = null)
-            else -> return
+        val holder = when (current) {
+            is State.Busy -> current.holder
+            is State.Requesting -> current.holder
+            else -> null
         }
+        if (holder?.ssrc != peerSsrc) return
+        state = if (current is State.Requesting) current.copy(holder = null) else State.Free
         releasedSsrc = peerSsrc
+        releasedTakenSequence = holder.takenSequence
         releasedAtMs = nowMs
     }
 
@@ -187,16 +205,13 @@ class OffNetworkFloor(private val ssrc: Long, localUserId: String) {
 
     private fun request() = FloorMessage(FloorType.REQUEST, ssrc, fields = listOf(FloorField.USER_ID to userIdBytes))
 
-    private fun taken(): FloorMessage {
-        sequence = (sequence + 1) and 0xffff
-        return FloorMessage(FloorType.TAKEN, ssrc, fields = listOf(
-            FloorField.GRANTED_PARTY to userIdBytes,
-            FloorField.PERMISSION_TO_REQUEST to FloorMessage.u16(1),
-            FloorField.USER_ID to userIdBytes,
-            FloorField.SEQUENCE to FloorMessage.u16(sequence),
-            FloorField.SSRC to ByteBuffer.allocate(6).putInt(ssrc.toInt()).array(),
-        ))
-    }
+    private fun taken() = FloorMessage(FloorType.TAKEN, ssrc, fields = listOf(
+        FloorField.GRANTED_PARTY to userIdBytes,
+        FloorField.PERMISSION_TO_REQUEST to FloorMessage.u16(1),
+        FloorField.USER_ID to userIdBytes,
+        FloorField.SEQUENCE to FloorMessage.u16(sequence),
+        FloorField.SSRC to ByteBuffer.allocate(6).putInt(ssrc.toInt()).array(),
+    ))
 
     private fun decodeUserId(value: ByteArray): String? = try {
         value.decodeToString(throwOnInvalidSequence = true).takeIf { URI(it).isAbsolute }

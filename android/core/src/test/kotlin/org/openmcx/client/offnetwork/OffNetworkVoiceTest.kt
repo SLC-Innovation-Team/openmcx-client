@@ -29,11 +29,12 @@ class OffNetworkVoiceTest {
         val audio = TestAudio()
         val sent = Channel<ByteArray>(Channel.UNLIMITED)
         val ended = CompletableDeferred<Long>()
+        val firstPacketCount = AtomicInteger()
         val voice = OffNetworkVoice(this, audio, TestCodec, media(), 42, { sent.trySend(it) },
             onCaptureEnded = { id, _ -> ended.complete(id) }, onPlayoutError = { error(it) })
         try {
             assertEquals(0, audio.sources.get())
-            voice.startCapture()
+            voice.startCapture { firstPacketCount.incrementAndGet() }
             withTimeout(3000) {
                 val first = RtpPacket.parse(sent.receive())!!
                 val second = RtpPacket.parse(sent.receive())!!
@@ -45,6 +46,7 @@ class OffNetworkVoiceTest {
                 assertEquals((first.timestamp + 320) and 0xffffffffL, second.timestamp)
                 assertEquals(FRAME, AmrWb.unpack(first.payload, octetAligned = false).single())
                 val id = ended.await()
+                assertEquals(1, firstPacketCount.get())
                 assertTrue(voice.isCurrentCapture(id))
                 assertEquals(1, audio.closedSources.get())
                 voice.stopCapture()

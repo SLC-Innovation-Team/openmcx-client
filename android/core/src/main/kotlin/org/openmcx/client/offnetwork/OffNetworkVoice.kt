@@ -50,13 +50,13 @@ class OffNetworkVoice(
     private var jitter: JitterBuffer? = null
     @Volatile private var playoutFailed = false
 
-    fun startCapture() {
+    fun startCapture(onFirstPacketSent: () -> Unit = {}) {
         check(captureId == null) { "Off-network microphone is already active" }
         val id = ++nextCaptureId
         captureId = id
         capture = scope.launch(Dispatchers.IO) {
             try {
-                captureSpeech()
+                captureSpeech(onFirstPacketSent)
                 onCaptureEnded(id, "Microphone stopped")
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -75,7 +75,7 @@ class OffNetworkVoice(
         capture = null
     }
 
-    private suspend fun captureSpeech() {
+    private suspend fun captureSpeech(onFirstPacketSent: () -> Unit) {
         val context = currentCoroutineContext()
         context.ensureActive()
         audio.source(duplex = false).use { microphone ->
@@ -93,7 +93,10 @@ class OffNetworkVoice(
                 context.ensureActive()
                 send(RtpPacket(media.payloadType, sequence, timestamp, ssrc, payload, first).encode())
                 sequence = (sequence + 1) and 0xffff
+            if (first) {
                 first = false
+                onFirstPacketSent()
+            }
             }
         }
         context.ensureActive()
