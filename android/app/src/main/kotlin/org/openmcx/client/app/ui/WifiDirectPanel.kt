@@ -32,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +40,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import java.net.InetAddress
 import org.openmcx.client.offnetwork.OffNetworkProfile
 
 @Composable
@@ -52,6 +57,7 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
     DisposableEffect(wifiDirect) {
         onDispose { wifiDirect.close() }
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { wifiDirect.refreshGroup() }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
@@ -79,12 +85,12 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
             OutlinedButton(enabled = wifiDirect.ready, onClick = wifiDirect::disconnect) {
                 Text("Disconnect")
             }
-            val interfaceName = wifiDirect.groupInterfaceName
-            if (interfaceName == null) {
-                Text("Waiting for the Wi-Fi Direct interface…", style = MaterialTheme.typography.bodySmall)
-            } else {
-                WifiDirectUdpProbePanel(interfaceName, group.isGroupOwner, group.groupOwnerAddress)
-                if (profile != null) MonpCallPanel(interfaceName, profile)
+            wifiDirect.link?.let { link ->
+                // A re-formed group can reuse the same interface name and address.
+                key(link) {
+                    WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
+                    if (profile != null) MonpCallPanel(link.interfaceName, profile)
+                }
             }
         }
         wifiDirect.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -92,10 +98,14 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
 }
 
 /** Observes Android's Wi-Fi P2P state while the off-network screen is displayed. */
-private class WifiDirectController(private val context: Context) {
+internal class WifiDirectController(private val context: Context) {
+    class Link(val interfaceName: String, val isGroupOwner: Boolean, val ownerAddress: InetAddress?)
+
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private var channel by mutableStateOf<WifiP2pManager.Channel?>(null)
     private var receiverRegistered = false
+    private var p2pEnabled = true
+    private var groupRequest = 0L
 
     val supported = manager != null && context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
     val ready: Boolean get() = channel != null
@@ -103,7 +113,7 @@ private class WifiDirectController(private val context: Context) {
         private set
     var group by mutableStateOf<WifiP2pInfo?>(null)
         private set
-    var groupInterfaceName by mutableStateOf<String?>(null)
+    var link by mutableStateOf<Link?>(null)
         private set
     var message by mutableStateOf(if (supported) null else "Wi-Fi Direct is unavailable on this device.")
         private set
@@ -122,7 +132,25 @@ private class WifiDirectController(private val context: Context) {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> refreshPeers()
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshGroup()
+                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                    val info = IntentCompat.getParcelableExtra(
+                        intent, WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java,
+                    )
+                    if (info?.groupFormed == false) clearGroup()
+                    refreshGroup()
+                }
+                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                    p2pEnabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) ==
+                        WifiP2pManager.WIFI_P2P_STATE_ENABLED
+                    if (p2pEnabled) {
+                        message = null
+                        refreshGroup()
+                    } else {
+                        clearGroup()
+                        peers = emptyList()
+                        message = "Wi-Fi Direct is disabled. Turn Wi-Fi on to reconnect."
+                    }
+                }
             }
         }
     }
@@ -133,8 +161,7 @@ private class WifiDirectController(private val context: Context) {
         channel = wifi.initialize(context, Looper.getMainLooper()) {
             channel = null
             peers = emptyList()
-            group = null
-            groupInterfaceName = null
+            clearGroup()
             message = "Wi-Fi Direct channel closed. Select Discover peers to retry."
         }
         if (channel == null) {
@@ -144,6 +171,7 @@ private class WifiDirectController(private val context: Context) {
         if (!receiverRegistered) {
             val filter = IntentFilter(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION).apply {
                 addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+                addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             }
             ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
             receiverRegistered = true
@@ -187,47 +215,57 @@ private class WifiDirectController(private val context: Context) {
     }
 
     fun disconnect() = withChannel { wifi, activeChannel ->
-        wifi.removeGroup(activeChannel, result("Disconnection", ::refreshGroup))
+        wifi.removeGroup(activeChannel, result("Disconnection") {
+            if (channel === activeChannel) clearGroup()
+        })
     }
 
     @SuppressLint("MissingPermission") // withChannel checks the runtime permission.
     private fun refreshPeers() = withChannel { wifi, activeChannel ->
         wifi.requestPeers(activeChannel) { result ->
-            if (channel === activeChannel && group == null) {
+            if (channel === activeChannel && p2pEnabled && group == null) {
                 peers = result.deviceList.filter { it.status == WifiP2pDevice.AVAILABLE }
             }
         }
     }
 
-    private fun refreshGroup() = withChannel { wifi, activeChannel ->
+    @SuppressLint("MissingPermission") // withChannel checks the runtime permission.
+    fun refreshGroup() = withChannel { wifi, activeChannel ->
+        if (!p2pEnabled) return@withChannel
+        val request = ++groupRequest
         wifi.requestConnectionInfo(activeChannel) { info ->
-            if (channel === activeChannel) {
-                val previous = group
-                val formedGroup = info?.takeIf { it.groupFormed }
-                group = formedGroup
-                if (formedGroup != null) {
-                    peers = emptyList()
-                    message = null
-                    refreshGroupInterface(wifi, activeChannel, formedGroup)
+            if (channel !== activeChannel || request != groupRequest) return@requestConnectionInfo
+            if (info?.groupFormed != true) {
+                clearGroup()
+                return@requestConnectionInfo
+            }
+            group = info
+            peers = emptyList()
+            wifi.requestGroupInfo(activeChannel) { details ->
+                if (channel !== activeChannel || request != groupRequest) return@requestGroupInfo
+                val interfaceName = details?.`interface`?.takeIf { it.isNotBlank() }
+                val ownerAddress = info.groupOwnerAddress
+                val waitingForPeer = info.isGroupOwner && details?.clientList?.isEmpty() == true
+                if (interfaceName == null || waitingForPeer) {
+                    link = null
+                    message = if (waitingForPeer) "Waiting for a Wi-Fi Direct peer…"
+                        else "Waiting for the Wi-Fi Direct interface…"
                 } else {
-                    groupInterfaceName = null
-                    if (previous != null) message = "Disconnected."
+                    val current = link
+                    if (current?.interfaceName != interfaceName || current.isGroupOwner != info.isGroupOwner ||
+                        current.ownerAddress != ownerAddress
+                    ) link = Link(interfaceName, info.isGroupOwner, ownerAddress)
+                    message = null
                 }
             }
         }
     }
 
-    @SuppressLint("MissingPermission") // Called by refreshGroup after checking the runtime permission.
-    private fun refreshGroupInterface(
-        wifi: WifiP2pManager,
-        activeChannel: WifiP2pManager.Channel,
-        formedGroup: WifiP2pInfo,
-    ) {
-        wifi.requestGroupInfo(activeChannel) { details ->
-            if (channel === activeChannel && group === formedGroup) {
-                groupInterfaceName = details?.`interface`?.takeIf { it.isNotBlank() }
-            }
-        }
+    private fun clearGroup() {
+        groupRequest++
+        if (group != null) message = "Disconnected."
+        group = null
+        link = null
     }
 
     private inline fun withChannel(action: (WifiP2pManager, WifiP2pManager.Channel) -> Unit) {
