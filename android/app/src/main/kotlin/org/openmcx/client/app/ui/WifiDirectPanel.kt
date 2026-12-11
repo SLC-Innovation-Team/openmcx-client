@@ -110,20 +110,24 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                     val owner = link.ownerAddress as? Inet4Address
                     if (link.isGroupOwner || owner != null) {
                         val mediaLock = remember { Mutex() }
-                        val openVideoChannel: OpenOffNetworkVideoChannel = { mode, sending ->
+                        val openVideoChannel: OpenOffNetworkVideoChannel = { mode, sending, groupRoute ->
                             if (mode == DirectVideoTransport.MULTICAST) {
                                 val group = InetAddresses.parseNumericAddress("239.255.24.37") as Inet4Address
                                 transport.openGroup(group, OFF_NETWORK_VIDEO_PORT)
                             } else {
                                 val local = InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address
-                                val peer = WifiDirectVideoPeer(local, owner.takeUnless { link.isGroupOwner }, OFF_NETWORK_VIDEO_PORT)
+                                val peer = WifiDirectVideoPeer(
+                                    local, owner.takeUnless { link.isGroupOwner }, OFF_NETWORK_VIDEO_PORT, groupRoute,
+                                )
                                 val direct = mode == DirectVideoTransport.DIRECT_MULTI_UNICAST
                                 val scope = this.takeIf { direct || mode == DirectVideoTransport.MULTI_UNICAST }
                                 peer.open(sending, multiUnicast = scope, direct = direct)
                             }
                         }
                         OffNetworkVideoButton(mediaLock, openVideoChannel)
-                        if (monp != null) OffNetworkGroupVideoPanel(transport, profile, monp.video, mediaLock, openVideoChannel)
+                        if (monp != null) OffNetworkGroupVideoPanel(
+                            transport, profile, monp.video, mediaLock, openVideoChannel,
+                        )
                     }
                 }
             }

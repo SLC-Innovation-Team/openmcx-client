@@ -41,14 +41,16 @@ internal class OffNetworkVideoTrial(
     private val counters = AtomicReference(Stats())
     val stats: Stats get() = counters.get()
 
-    suspend fun send(): Unit = coroutineScope {
+    suspend fun send(canTransmit: () -> Boolean = { true }): Unit = coroutineScope {
+        if (!canTransmit()) return@coroutineScope
         openChannel(true).use { channel ->
+            if (!canTransmit()) return@use
             val context = currentCoroutineContext()
             val failure = CompletableDeferred<Exception>()
             val rtp = OffNetworkVideoPacketizer()
             devices.capture(FORMAT) { picture ->
                 try {
-                    sendPicture(channel, rtp, picture) { context.isActive && !failure.isCompleted }
+                    sendPicture(channel, rtp, picture) { context.isActive && !failure.isCompleted && canTransmit() }
                 } catch (error: Exception) {
                     failure.complete(error)
                 }

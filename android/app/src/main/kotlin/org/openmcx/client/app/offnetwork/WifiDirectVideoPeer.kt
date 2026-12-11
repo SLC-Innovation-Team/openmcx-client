@@ -33,9 +33,12 @@ internal class WifiDirectVideoPeer(
     private val localAddress: Inet4Address,
     groupOwner: Inet4Address?,
     private val port: Int = 49_004,
+    private val group: WifiDirectVideoDirectory.Route? = null,
 ) {
     // Null on the Group Owner, whose peer must first send a datagram.
     private val knownPeer = groupOwner?.let { InetSocketAddress(it, port) }
+    private val directoryPeer = if (group == null) knownPeer
+        else group.coordinatorAddress.takeUnless { it == localAddress }?.let { InetSocketAddress(it, group.port) }
 
     suspend fun open(
         sending: Boolean,
@@ -43,16 +46,23 @@ internal class WifiDirectVideoPeer(
         direct: Boolean = false,
     ): OffNetworkDatagramChannel {
         require(!direct || multiUnicast != null) { "Direct distribution requires a multi-unicast scope" }
+        require(group == null || direct) { "A group video directory requires direct distribution" }
         val socket = DatagramSocket(InetSocketAddress(localAddress, port))
         return try {
             socket.soTimeout = POLL_MS
-            if (direct && sending && knownPeer != null) {
-                val channel = DirectFanOutChannel(socket, knownPeer)
-                channel.refreshDirectory(firstOnly = true)
-                checkNotNull(multiUnicast).launch(Dispatchers.IO) { channel.refreshDirectory(firstOnly = false) }
+            if (direct && sending && (directoryPeer != null || group != null)) {
+                val channel = DirectFanOutChannel(socket)
+                if (directoryPeer != null) {
+                    channel.refreshDirectory(firstOnly = true)
+                    checkNotNull(multiUnicast).launch(Dispatchers.IO) { channel.refreshDirectory(firstOnly = false) }
+                }
                 return channel
             }
 
+            if (group != null) {
+                group.directory?.setLocalWatching(group.session, true)
+                return VideoChannel(socket, null, refreshSubscription = true, direct = true)
+            }
             val destination = if (sending) socket.awaitWatcher() else null
             when {
                 multiUnicast == null || knownPeer != null ->
@@ -100,14 +110,21 @@ internal class WifiDirectVideoPeer(
             var sourceOfVideo = knownPeer
             var sourceExpires = System.nanoTime()
             var nextWatch = System.nanoTime()
+            val watch = group?.watch ?: WATCH
             while (currentCoroutineContext().isActive) {
                 val now = System.nanoTime()
-                if (knownPeer != null && now - nextWatch >= 0) {
-                    socket.sendTo(WATCH, knownPeer)
+                if (directoryPeer != null && now - nextWatch >= 0) {
+                    socket.sendTo(watch, directoryPeer)
                     nextWatch = now + if (refreshSubscription) WATCH_REFRESH_NANOS else POLL_NANOS
                 }
                 if (!socket.read(incoming)) continue
                 val source = incoming.peer(allowOtherClients = direct) ?: continue
+                if (group != null) {
+                    if (source.address == group.authorizedSource() && incoming.isRtp()) {
+                        onMessage(incoming.data.copyOf(incoming.length))
+                    }
+                    continue
+                }
                 if (direct && source == knownPeer) {
                     val announced = incoming.addresses(DIRECT_SOURCE)?.singleOrNull()
                     if (announced != null && announced != localAddress) {
@@ -133,7 +150,10 @@ internal class WifiDirectVideoPeer(
             }
         }
 
-        override fun close() = socket.close()
+        override fun close() {
+            group?.directory?.setLocalWatching(group.session, false)
+            socket.close()
+        }
     }
 
     private inner class FanOutChannel(
@@ -167,27 +187,30 @@ internal class WifiDirectVideoPeer(
 
     private inner class DirectFanOutChannel(
         private val socket: DatagramSocket,
-        private val owner: InetSocketAddress,
     ) : OffNetworkDatagramChannel {
         private val directory = AtomicReference<Directory?>()
 
         suspend fun refreshDirectory(firstOnly: Boolean) {
             val context = currentCoroutineContext()
             val packet = videoPacket()
+            val lookupPeer = checkNotNull(directoryPeer)
+            val lookup = group?.lookup ?: DIRECT_OFFER
             var nextOffer = System.nanoTime()
             try {
                 while (true) {
                     context.ensureActive()
                     val now = System.nanoTime()
                     if (now - nextOffer >= 0) {
-                        socket.sendTo(DIRECT_OFFER, owner)
+                        socket.sendTo(lookup, lookupPeer)
                         nextOffer = now + WATCH_REFRESH_NANOS
                     }
-                    if (!socket.read(packet) || packet.peer() != owner) continue
-                    val addresses = packet.addresses(DIRECT_PEERS) ?: continue
-                    val peers = addresses.filter { it != localAddress && it != owner.address }
+                    if (!socket.read(packet) || packet.socketAddress != lookupPeer) continue
+                    val addresses = (if (group != null) group.peers(packet) else packet.addresses(DIRECT_PEERS))
+                        ?: continue
+                    val peers = addresses.filter { it != localAddress && (group != null || it != lookupPeer.address) }
                         .map { InetSocketAddress(it, port) }
-                    directory.set(Directory(listOf(owner) + peers, System.nanoTime() + WATCH_EXPIRY_NANOS))
+                    val destinations = if (group != null) peers else listOf(lookupPeer) + peers
+                    directory.set(Directory(destinations, System.nanoTime() + WATCH_EXPIRY_NANOS))
                     if (firstOnly) return
                 }
             } catch (error: SocketException) {
@@ -196,8 +219,14 @@ internal class WifiDirectVideoPeer(
         }
 
         override fun send(message: ByteArray) {
+            if (directoryPeer == null) {
+                val route = checkNotNull(group)
+                val recipients = checkNotNull(route.directory).recipients(route.session, InetSocketAddress(localAddress, port))
+                for (peer in recipients) socket.sendTo(message, peer)
+                return
+            }
             val current = checkNotNull(directory.get())
-            if (System.nanoTime() - current.expiresAt >= 0) throw IOException("Group Owner video directory timed out")
+            if (System.nanoTime() - current.expiresAt >= 0) throw IOException("Video directory timed out")
             for (peer in current.peers) socket.sendTo(message, peer)
         }
 

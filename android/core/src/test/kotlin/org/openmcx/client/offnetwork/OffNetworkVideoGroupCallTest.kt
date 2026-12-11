@@ -59,12 +59,14 @@ class OffNetworkVideoGroupCallTest {
     fun receiverExpiresTheInvitationWhenTheSenderDisappears() {
         val sender = call("team", "alice")
         val viewer = call("team", "bob")
-        viewer.receive(checkNotNull(sender.start(OffNetworkVideoGroupMode.RELAY, 0, utcSeconds)), 10)
+        viewer.receive(checkNotNull(sender.start(OffNetworkVideoGroupMode.DIRECT, 0, utcSeconds)), 10)
         assertNotNull(viewer.active)
+        assertEquals(sender.coordinatorAddress, viewer.coordinatorAddress)
         viewer.onTimer(4_009)
         assertNotNull(viewer.active)
         viewer.onTimer(4_010)
         assertNull(viewer.active)
+        assertNull(viewer.coordinatorAddress)
     }
 
     @Test
@@ -110,6 +112,7 @@ class OffNetworkVideoGroupCallTest {
         )
         val received = checkNotNull(MonpVideoGroupAnnouncement.decode(bytes))
         assertEquals(session, received.session)
+        assertEquals("192.168.49.7", received.coordinatorAddress?.hostAddress)
         assertTrue(received.confirmMode)
         assertNull(MonpGroupCallAnnouncement.decode(bytes))
         assertNull(MonpVideoGroupAnnouncement.decode(bytes.copyOfRange(1, bytes.size)))
@@ -117,6 +120,26 @@ class OffNetworkVideoGroupCallTest {
         val inner = checkNotNull(MonpGroupCallAnnouncement.decodeForType(bytes.copyOfRange(1, bytes.size), 0x82.toByte()))
         val wrongMedia = inner.copy(sdp = inner.sdp.replace("m=video 49004", "m=video 49005"))
         assertNull(MonpVideoGroupAnnouncement.decode(byteArrayOf(0x16) + wrongMedia.encodeForType(0x82.toByte())))
+    }
+
+    @Test
+    fun firstValidAnnouncementPinsTheCoordinatorForTheLifetimeOfTheCall() {
+        val session = OffNetworkVideoGroupSession(UUID.randomUUID(), "team", "alice", OffNetworkVideoGroupMode.DIRECT)
+        val viewer = call("team", "bob")
+        val invalid = MonpVideoGroupAnnouncement.encode(session, "239.255.24.37", 1_000, utcSeconds)
+        viewer.receive(invalid, 10)
+        assertNull(viewer.active)
+        assertNull(viewer.coordinatorAddress)
+
+        val announcement = MonpVideoGroupAnnouncement.encode(session, "192.168.49.7", 1_000, utcSeconds)
+        viewer.receive(announcement, 20)
+        assertEquals(session, viewer.active)
+        val conflicting = MonpVideoGroupAnnouncement.encode(session, "192.168.49.8", 1_000, utcSeconds)
+        viewer.receive(conflicting, 1_000)
+        assertEquals("192.168.49.7", viewer.coordinatorAddress?.hostAddress)
+        viewer.onTimer(4_020)
+        assertNull(viewer.active)
+        assertNull(viewer.coordinatorAddress)
     }
 
     @Test

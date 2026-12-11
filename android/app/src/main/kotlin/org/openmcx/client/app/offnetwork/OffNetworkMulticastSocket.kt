@@ -5,6 +5,7 @@
 package org.openmcx.client.app.offnetwork
 
 import java.net.DatagramPacket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
@@ -18,7 +19,7 @@ internal class OffNetworkMulticastSocket(
     network: NetworkInterface,
     address: InetAddress,
     port: Int,
-) : OffNetworkDatagramChannel {
+) : OffNetworkGroupDatagramChannel {
     private val ownAddresses = network.inetAddresses.toList().toSet()
     private val destination = InetSocketAddress(address, port)
     private val socket = MulticastSocket(null).also { multicast ->
@@ -52,7 +53,7 @@ internal class OffNetworkMulticastSocket(
         sender.send(DatagramPacket(message, message.size, destination))
     }
 
-    override suspend fun receive(onMessage: suspend (ByteArray) -> Unit) {
+    override suspend fun receiveFrom(onMessage: suspend (Inet4Address, ByteArray) -> Unit) {
         val packet = DatagramPacket(ByteArray(MAX_DATAGRAM_BYTES), MAX_DATAGRAM_BYTES)
         while (currentCoroutineContext().isActive) {
             packet.length = MAX_DATAGRAM_BYTES
@@ -62,7 +63,8 @@ internal class OffNetworkMulticastSocket(
                 // Observe coroutine cancellation even when the group is idle.
                 continue
             }
-            if (packet.address !in ownAddresses) onMessage(packet.data.copyOf(packet.length))
+            val source = packet.address as? Inet4Address ?: continue
+            if (source !in ownAddresses) onMessage(source, packet.data.copyOf(packet.length))
         }
     }
 

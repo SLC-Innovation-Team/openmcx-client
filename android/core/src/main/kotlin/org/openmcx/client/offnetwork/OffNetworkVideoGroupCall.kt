@@ -4,6 +4,7 @@
 
 package org.openmcx.client.offnetwork
 
+import java.net.Inet4Address
 import java.util.UUID
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -39,6 +40,8 @@ class OffNetworkVideoGroupCall(
 ) {
     var active: OffNetworkVideoGroupSession? = null
         private set
+    var coordinatorAddress: Inet4Address? = null
+        private set
     var nextTimerAtMs: Long? = null
         private set
     var acceptedUsers: Set<String> = emptySet()
@@ -52,10 +55,14 @@ class OffNetworkVideoGroupCall(
         expireRemote(nowMs)
         if (active != null) return null
         val session = OffNetworkVideoGroupSession(UUID.randomUUID(), groupId, localUserId, mode)
+        val coordinator = if (mode == OffNetworkVideoGroupMode.DIRECT) {
+            MonpVideoGroupAnnouncement.coordinatorAddress(localIpv4Address) ?: return null
+        } else null
         val message = MonpVideoGroupAnnouncement.encode(session, localIpv4Address, ANNOUNCE_INTERVAL_MS.toInt(), utcSeconds)
         localAnnouncement = message
         confirmMode = true
         active = session
+        coordinatorAddress = coordinator
         nextTimerAtMs = nowMs + ANNOUNCE_INTERVAL_MS
         return message
     }
@@ -113,11 +120,12 @@ class OffNetworkVideoGroupCall(
         }
 
         if (session.id in ended) return null
-        if (current?.id == session.id && current != session) return null
+        if (current?.id == session.id && (current != session || coordinatorAddress != announcement.coordinatorAddress)) return null
         // Every phone makes the same choice if two users start at nearly the same time.
         if (current != null && current.id < session.id) return null
         val release = current?.let { stop(it.id, nowMs) }
         active = session
+        coordinatorAddress = announcement.coordinatorAddress
         confirmMode = announcement.confirmMode
         nextTimerAtMs = nowMs + REMOTE_TIMEOUT_MS
         return release
@@ -130,6 +138,7 @@ class OffNetworkVideoGroupCall(
 
     private fun clear() {
         active = null
+        coordinatorAddress = null
         nextTimerAtMs = null
         localAnnouncement = null
         confirmMode = false

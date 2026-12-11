@@ -4,6 +4,8 @@
 
 package org.openmcx.client.offnetwork
 
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.UUID
 
 const val OFF_NETWORK_MONP_GROUP = "239.255.24.37"
@@ -35,7 +37,11 @@ object MonpVideoGroupAnnouncement {
     private const val MEDIA = "m=video $OFF_NETWORK_VIDEO_PORT RTP/AVP 96"
     private const val H264 = "a=rtpmap:96 H264/90000"
 
-    internal class Received(val session: OffNetworkVideoGroupSession, val confirmMode: Boolean)
+    internal class Received(
+        val session: OffNetworkVideoGroupSession,
+        val confirmMode: Boolean,
+        val coordinatorAddress: Inet4Address?,
+    )
 
     internal fun encode(
         session: OffNetworkVideoGroupSession,
@@ -83,7 +89,25 @@ object MonpVideoGroupAnnouncement {
         val transport = OffNetworkVideoGroupMode.entries.firstOrNull { it.wireName == mode } ?: return null
         val session = OffNetworkVideoGroupSession(sessionId, announcement.groupId, announcement.originatingUserId, transport)
         if (announcement.callId != session.callId) return null
-        return Received(session, announcement.confirmMode)
+        // The initiator already advertises its address in the prototype SDP origin.
+        val coordinator = if (transport == OffNetworkVideoGroupMode.DIRECT) {
+            val origin = attribute(sdp, "o=")?.split(' ') ?: return null
+            if (origin.size != 6 || origin[3] != "IN" || origin[4] != "IP4") return null
+            coordinatorAddress(origin[5]) ?: return null
+        } else null
+        return Received(session, announcement.confirmMode, coordinator)
+    }
+
+    internal fun coordinatorAddress(text: String): Inet4Address? {
+        val octets = text.split('.')
+        if (octets.size != 4) return null
+        val bytes = ByteArray(4)
+        for ((index, octet) in octets.withIndex()) {
+            val value = octet.toIntOrNull()?.takeIf { it in 0..255 && it.toString() == octet } ?: return null
+            bytes[index] = value.toByte()
+        }
+        val address = InetAddress.getByAddress(bytes) as Inet4Address
+        return address.takeUnless { it.isAnyLocalAddress || it.isMulticastAddress || text == "255.255.255.255" }
     }
 
     private fun attribute(lines: List<String>, prefix: String): String? =

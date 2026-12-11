@@ -9,6 +9,9 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,11 +26,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.openmcx.client.media.RtpPacket
 import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_DATAGRAM_BYTES
+import org.openmcx.client.offnetwork.OffNetworkVideoFloor
+import org.openmcx.client.offnetwork.OffNetworkVideoGroupCall
+import org.openmcx.client.offnetwork.OffNetworkVideoGroupMode
 
 class WifiDirectVideoPeerTest {
     @Before fun onLinux() {
@@ -154,6 +161,214 @@ class WifiDirectVideoPeerTest {
         groupOwnerAcceptsAnotherClient(direct = true)
     }
 
+    @Test
+    fun eitherClientCanCoordinateAndExchangeVideoWithTheGroupOwnerApplicationClosed() = runBlocking {
+        val ownerIp = InetAddress.getByName("127.0.0.1") as Inet4Address
+        val alice = InetAddress.getByName("127.0.0.2") as Inet4Address
+        val bob = InetAddress.getByName("127.0.0.3") as Inet4Address
+        exchangeDirectGroupVideo(ownerIp, alice, bob)
+        exchangeDirectGroupVideo(ownerIp, bob, alice)
+    }
+
+    private suspend fun exchangeDirectGroupVideo(
+        ownerIp: Inet4Address,
+        initiatorIp: Inet4Address,
+        participantIp: Inet4Address,
+    ) = withContext(Dispatchers.IO) {
+        val (port, directoryPort) = videoPorts(initiatorIp)
+        val initiatorAddress = checkNotNull(initiatorIp.hostAddress)
+        val participantAddress = checkNotNull(participantIp.hostAddress)
+        val initiatorCall = OffNetworkVideoGroupCall("team", "initiator", initiatorAddress)
+        val participantCall = OffNetworkVideoGroupCall("team", "participant", participantAddress)
+        val announcement = checkNotNull(initiatorCall.start(OffNetworkVideoGroupMode.DIRECT, 0, 1_700_000_000))
+        participantCall.receive(announcement, 10)
+        val session = checkNotNull(initiatorCall.active).id
+        val coordinator = checkNotNull(participantCall.coordinatorAddress)
+        assertEquals(initiatorIp, coordinator)
+        val directory = WifiDirectVideoDirectory(coordinator, directoryPort, port)
+        directory.setSession(session)
+        val server = launch { directory.serve() }
+        val initiatorFloor = OffNetworkVideoFloor(session, "initiator", initiatorAddress, initiatorAddress)
+        val participantFloor = OffNetworkVideoFloor(session, "participant", participantAddress, initiatorAddress)
+        val initialGrant = checkNotNull(initiatorFloor.request(20))
+        participantFloor.receive(initialGrant, initiatorAddress, 30)
+        assertEquals(initiatorAddress, participantFloor.snapshot(31).holder?.address)
+        val source = AtomicReference(initiatorIp)
+        val initiatorRoute = WifiDirectVideoDirectory.Route(session, coordinator, directory, source::get, directoryPort)
+        val participantRoute = WifiDirectVideoDirectory.Route(session, coordinator, null, source::get, directoryPort)
+        try {
+            withTimeout(5_000) {
+                val received = Channel<ByteArray>(Channel.CONFLATED)
+                val viewer = watch(participantIp, ownerIp, port, received, direct = true, group = participantRoute)
+                try {
+                    val sender = InetSocketAddress(initiatorIp, port)
+                    while (directory.recipients(session, sender).isEmpty()) delay(25)
+                    val frame = RtpPacket(96, 7, 42L, 10L, byteArrayOf(0x65), marker = true).encode()
+                    WifiDirectVideoPeer(initiatorIp, ownerIp, port, initiatorRoute)
+                        .open(sending = true, multiUnicast = this, direct = true).use { it.send(frame) }
+                    assertArrayEquals(frame, received.receive())
+                } finally {
+                    viewer.cancelAndJoin()
+                }
+            }
+
+            val release = checkNotNull(initiatorFloor.release(50))
+            participantFloor.receive(release, initiatorAddress, 60)
+            val request = checkNotNull(participantFloor.request(70))
+            val grant = checkNotNull(initiatorFloor.receive(request, participantAddress, 80))
+            participantFloor.receive(grant, initiatorAddress, 90)
+            assertEquals(participantAddress, initiatorFloor.snapshot(91).holder?.address)
+            source.set(participantIp)
+            withTimeout(5_000) {
+                val received = Channel<ByteArray>(Channel.CONFLATED)
+                val viewer = watch(initiatorIp, ownerIp, port, received, direct = true, group = initiatorRoute)
+                try {
+                    val sender = InetSocketAddress(participantIp, port)
+                    while (directory.recipients(session, sender).isEmpty()) delay(25)
+                    val frame = RtpPacket(96, 7, 42L, 11L, byteArrayOf(0x65), marker = true).encode()
+                    WifiDirectVideoPeer(participantIp, ownerIp, port, participantRoute)
+                        .open(sending = true, multiUnicast = this, direct = true).use { it.send(frame) }
+                    assertArrayEquals(frame, received.receive())
+                    assertEquals(session, participantCall.active?.id)
+                } finally {
+                    viewer.cancelAndJoin()
+                }
+            }
+        } finally {
+            server.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun groupVideoFlowsBetweenClientsBeforeTheOwnerJoinsAndAfterItLeaves() = runBlocking {
+        val ownerIp = InetAddress.getByName("127.0.0.1") as Inet4Address
+        val senderIp = InetAddress.getByName("127.0.0.2") as Inet4Address
+        val viewerIp = InetAddress.getByName("127.0.0.3") as Inet4Address
+        val (port, directoryPort) = videoPorts(ownerIp)
+        val session = UUID.randomUUID()
+        val directory = WifiDirectVideoDirectory(ownerIp, directoryPort, port)
+        directory.setSession(session)
+        val server = launch(Dispatchers.IO) { directory.serve() }
+        val source = AtomicReference(senderIp)
+        val clientRoute = WifiDirectVideoDirectory.Route(session, ownerIp, null, source::get, directoryPort)
+        val ownerRoute = WifiDirectVideoDirectory.Route(session, ownerIp, directory, source::get, directoryPort)
+        val clientPackets = Channel<ByteArray>(Channel.CONFLATED)
+        val ownerPackets = Channel<ByteArray>(Channel.CONFLATED)
+        val picture = RtpPacket(96, 7, 42L, 10L, byteArrayOf(0x65), marker = true).encode()
+        val viewer = watch(viewerIp, ownerIp, port, clientPackets, direct = true, group = clientRoute)
+        val sender = launch(Dispatchers.IO) {
+            WifiDirectVideoPeer(senderIp, ownerIp, port, clientRoute)
+                .open(sending = true, multiUnicast = this, direct = true).use { channel ->
+                    while (isActive) {
+                        channel.send(picture)
+                        delay(25)
+                    }
+                }
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                DatagramSocket(InetSocketAddress(ownerIp, port)).use { probe ->
+                    assertArrayEquals(picture, withTimeout(5_000) { clientPackets.receive() })
+                    assertNoMedia(probe)
+                }
+                val owner = watch(ownerIp, null, port, ownerPackets, direct = true, group = ownerRoute)
+                try {
+                    assertArrayEquals(picture, withTimeout(5_000) { ownerPackets.receive() })
+                    assertArrayEquals(picture, withTimeout(5_000) { clientPackets.receive() })
+                } finally {
+                    owner.cancelAndJoin()
+                }
+                // Allow the sender to refresh its destinations.
+                delay(750)
+                DatagramSocket(InetSocketAddress(ownerIp, port)).use { probe ->
+                    clientPackets.tryReceive()
+                    assertArrayEquals(picture, withTimeout(5_000) { clientPackets.receive() })
+                    assertNoMedia(probe)
+                }
+                sender.cancelAndJoin()
+                source.set(ownerIp)
+                clientPackets.tryReceive()
+                val next = RtpPacket(96, 7, 42L, 11L, byteArrayOf(0x65), marker = true).encode()
+                WifiDirectVideoPeer(ownerIp, null, port, ownerRoute)
+                    .open(sending = true, multiUnicast = this, direct = true).use { channel ->
+                        channel.send(next)
+                        assertArrayEquals(next, withTimeout(5_000) { clientPackets.receive() })
+                    }
+            }
+        } finally {
+            sender.cancelAndJoin()
+            viewer.cancelAndJoin()
+            server.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun directWatchersFollowTheGrantAndRejectThePreviousSenderImmediately() = runBlocking {
+        val ownerIp = InetAddress.getByName("127.0.0.1") as Inet4Address
+        val firstIp = InetAddress.getByName("127.0.0.2") as Inet4Address
+        val nextIp = InetAddress.getByName("127.0.0.3") as Inet4Address
+        val viewerIp = InetAddress.getByName("127.0.0.4") as Inet4Address
+        val (port, directoryPort) = videoPorts(ownerIp)
+        val session = UUID.randomUUID()
+        val directory = WifiDirectVideoDirectory(ownerIp, directoryPort, port)
+        directory.setSession(session)
+        val server = launch(Dispatchers.IO) { directory.serve() }
+        val source = AtomicReference(firstIp)
+        val clientRoute = WifiDirectVideoDirectory.Route(session, ownerIp, null, source::get, directoryPort)
+        val ownerRoute = WifiDirectVideoDirectory.Route(session, ownerIp, directory, source::get, directoryPort)
+        val receivedOwner = Channel<ByteArray>(Channel.UNLIMITED)
+        val receivedViewer = Channel<ByteArray>(Channel.UNLIMITED)
+        val owner = watch(ownerIp, null, port, receivedOwner, direct = true, group = ownerRoute)
+        val viewer = watch(viewerIp, ownerIp, port, receivedViewer, direct = true, group = clientRoute)
+        val first = RtpPacket(96, 7, 42L, 10L, byteArrayOf(0x65), marker = true).encode()
+        val former = RtpPacket(96, 8, 84L, 10L, byteArrayOf(0x41), marker = true).encode()
+        val next = RtpPacket(96, 7, 42L, 11L, byteArrayOf(0x65), marker = true).encode()
+        try {
+            withContext(Dispatchers.IO) {
+                withTimeout(5_000) {
+                    val sender = InetSocketAddress(firstIp, port)
+                    while (directory.recipients(session, sender).size != 2) delay(25)
+                    WifiDirectVideoPeer(firstIp, ownerIp, port, clientRoute).open(sending = true, multiUnicast = this, direct = true)
+                        .use { it.send(first) }
+                    assertArrayEquals(first, receivedOwner.receive())
+                }
+                source.set(nextIp)
+                // The old sender transmits to both viewers after the grant has changed.
+                DatagramSocket(InetSocketAddress(firstIp, port)).use { stale ->
+                    stale.send(DatagramPacket(former, former.size, ownerIp, port))
+                    stale.send(DatagramPacket(former, former.size, viewerIp, port))
+                }
+                withTimeout(2_500) {
+                    WifiDirectVideoPeer(nextIp, ownerIp, port, clientRoute).open(sending = true, multiUnicast = this, direct = true)
+                        .use { sender ->
+                            // Keep sending while the directory learns the viewer's subscription.
+                            val sending = launch {
+                                while (isActive) {
+                                    sender.send(next)
+                                    delay(25)
+                                }
+                            }
+                            try {
+                                assertArrayEquals(next, receivedOwner.receive())
+                                var packet = receivedViewer.receive()
+                                // The first transmission may have reached the viewer before the grant changed.
+                                if (packet.contentEquals(first)) packet = receivedViewer.receive()
+                                assertArrayEquals(next, packet)
+                            } finally {
+                                sending.cancelAndJoin()
+                            }
+                        }
+                }
+            }
+        } finally {
+            viewer.cancelAndJoin()
+            owner.cancelAndJoin()
+            server.cancelAndJoin()
+            receivedViewer.cancel()
+            receivedOwner.cancel()
+        }
+    }
+
     private suspend fun groupOwnerAcceptsAnotherClient(direct: Boolean) = coroutineScope {
         val ownerIp = InetAddress.getByName("127.0.0.1") as Inet4Address
         val clientA = InetAddress.getByName("127.0.0.2") as Inet4Address
@@ -245,9 +460,27 @@ class WifiDirectVideoPeerTest {
         port: Int,
         onPacket: Channel<ByteArray>,
         direct: Boolean = false,
+        group: WifiDirectVideoDirectory.Route? = null,
     ) = launch(Dispatchers.IO) {
-        WifiDirectVideoPeer(local, owner, port).open(sending = false, multiUnicast = this, direct = direct)
+        WifiDirectVideoPeer(local, owner, port, group).open(sending = false, multiUnicast = this, direct = direct)
             .use { channel -> channel.receive { onPacket.send(it) } }
+    }
+
+    private fun videoPorts(owner: Inet4Address): Pair<Int, Int> =
+        DatagramSocket(InetSocketAddress(owner, 0)).use { media ->
+            DatagramSocket(InetSocketAddress(owner, 0)).use { directory -> media.localPort to directory.localPort }
+        }
+
+    private fun assertNoMedia(probe: DatagramSocket) {
+        probe.soTimeout = 750
+        val packet = DatagramPacket(ByteArray(OFF_NETWORK_VIDEO_DATAGRAM_BYTES), OFF_NETWORK_VIDEO_DATAGRAM_BYTES)
+        val received = try {
+            probe.receive(packet)
+            packet.socketAddress
+        } catch (_: SocketTimeoutException) {
+            null
+        }
+        assertNull("Group Owner outside the call received RTP", received)
     }
 
     private suspend fun sendAndRestart(ownerSends: Boolean) = coroutineScope {

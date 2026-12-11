@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import java.util.UUID
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -57,6 +58,7 @@ import kotlinx.coroutines.withContext
 import org.openmcx.client.app.media.AndroidVideo
 import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
 import org.openmcx.client.app.offnetwork.OffNetworkVideoTrial
+import org.openmcx.client.app.offnetwork.WifiDirectVideoDirectory
 import org.openmcx.client.offnetwork.OffNetworkVideoGroupMode
 
 internal enum class DirectVideoTransport(val label: String, val groupMode: OffNetworkVideoGroupMode? = null) {
@@ -67,7 +69,7 @@ internal enum class DirectVideoTransport(val label: String, val groupMode: OffNe
 }
 
 internal typealias OpenOffNetworkVideoChannel =
-    suspend CoroutineScope.(DirectVideoTransport, sending: Boolean) -> OffNetworkDatagramChannel
+    suspend CoroutineScope.(DirectVideoTransport, sending: Boolean, WifiDirectVideoDirectory.Route?) -> OffNetworkDatagramChannel
 
 internal enum class VideoRole { WATCH, SEND }
 private const val VIDEO_TAG = "mcx.offnetwork.video"
@@ -94,6 +96,11 @@ internal fun DirectVideoDialog(
     sessionDetails: String? = null,
     onMediaReady: () -> Unit = {},
     onMediaFailure: (String) -> Unit = {},
+    groupRoute: WifiDirectVideoDirectory.Route? = null,
+    canTransmit: () -> Boolean = { true },
+    transmitToken: UUID? = null,
+    closeLabel: String? = null,
+    extraAction: @Composable () -> Unit = {},
     close: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -113,10 +120,10 @@ internal fun DirectVideoDialog(
         if (fixedRole == null) role = null else close()
     }
 
-    LaunchedEffect(role) {
+    LaunchedEffect(role, transmitToken) {
         val selected = role ?: return@LaunchedEffect
         val trial = OffNetworkVideoTrial(video) { sending ->
-            openChannel(mode, sending).also { onMediaReady() }
+            openChannel(mode, sending, groupRoute).also { onMediaReady() }
         }
         val previousDecoded = video.decoded.get()
         video.lastError = null
@@ -162,7 +169,7 @@ internal fun DirectVideoDialog(
                 try {
                     withContext(Dispatchers.IO) {
                         mediaLock.withLock {
-                            if (selected == VideoRole.SEND) trial.send() else trial.receive()
+                            if (selected == VideoRole.SEND) trial.send(canTransmit) else trial.receive()
                         }
                     }
                 } finally {
@@ -221,8 +228,9 @@ internal fun DirectVideoDialog(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (fixedRole != null) {
+                        extraAction()
                         TextButton(onClick = close) {
-                            Text(if (fixedRole == VideoRole.SEND) "End group video" else "Leave video")
+                            Text(closeLabel ?: if (fixedRole == VideoRole.SEND) "End group video" else "Leave video")
                         }
                     } else if (role == null) {
                         TextButton(onClick = { role = VideoRole.WATCH }) { Text("Watch") }

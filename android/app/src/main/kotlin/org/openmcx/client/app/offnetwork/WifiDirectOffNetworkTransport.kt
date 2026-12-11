@@ -24,7 +24,7 @@ internal class WifiDirectOffNetworkTransport(
         get() = network().inetAddresses.toList().filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress
             ?: throw IOException("No IPv4 address on $interfaceName")
 
-    override fun openGroup(address: Inet4Address, port: Int): OffNetworkDatagramChannel {
+    override fun openGroup(address: Inet4Address, port: Int): OffNetworkGroupDatagramChannel {
         require(address.isMulticastAddress && port in 1..65535) { "Invalid IPv4 multicast endpoint" }
         val network = network()
         val lock = multicastLock
@@ -35,7 +35,7 @@ internal class WifiDirectOffNetworkTransport(
             lock.release()
             throw failure
         }
-        return object : OffNetworkDatagramChannel by socket {
+        return object : OffNetworkGroupDatagramChannel by socket {
             private val closed = AtomicBoolean()
 
             override fun close() {
