@@ -25,6 +25,7 @@ internal class WifiDirectVideoDirectory(
     val localAddress: Inet4Address,
     private val port: Int = PORT,
     private val mediaPort: Int = OFF_NETWORK_VIDEO_PORT,
+    private val trace: OffNetworkVideoSignallingTrace? = null,
 ) {
     class Route(
         val session: UUID,
@@ -32,9 +33,14 @@ internal class WifiDirectVideoDirectory(
         val directory: WifiDirectVideoDirectory?,
         val authorizedSource: () -> Inet4Address?,
         val port: Int = PORT,
+        val trace: OffNetworkVideoSignallingTrace? = null,
     ) {
         val watch = header(WATCH, session).array()
         val lookup = header(LOOKUP, session).array()
+
+        fun record(direction: String, message: () -> String) {
+            trace?.record(direction, session, message)
+        }
 
         fun peers(packet: DatagramPacket): List<Inet4Address>? {
             if (packet.length !in HEADER_BYTES..OFF_NETWORK_VIDEO_DATAGRAM_BYTES ||
@@ -60,7 +66,9 @@ internal class WifiDirectVideoDirectory(
     }
 
     fun setLocalWatching(session: UUID, watching: Boolean) {
-        registrations.get()?.takeIf { it.session == session }?.localWatching?.set(watching)
+        val active = registrations.get()?.takeIf { it.session == session } ?: return
+        active.localWatching.set(watching)
+        trace?.record("LOCAL", session) { "DIRECTORY_WATCH listening=$watching endpoint=${localAddress.hostAddress}:$mediaPort" }
     }
 
     fun recipients(session: UUID, sender: InetSocketAddress): List<InetSocketAddress> {
@@ -98,12 +106,19 @@ internal class WifiDirectVideoDirectory(
                 val active = registrations.get()?.takeIf { it.session == session } ?: continue
                 val peer = packet.socketAddress as InetSocketAddress
                 when (command) {
-                    WATCH -> active.remotes[peer] = System.nanoTime()
+                    WATCH -> {
+                        active.remotes[peer] = System.nanoTime()
+                        trace?.record("RX", session) { "DIRECTORY_WATCH src=$peer dst=${socket.localSocketAddress}" }
+                    }
                     LOOKUP -> {
+                        trace?.record("RX", session) { "DIRECTORY_LOOKUP src=$peer dst=${socket.localSocketAddress}" }
                         val peers = recipients(session, peer).take(MAX_PEERS)
                         val reply = header(PEERS, session, peers.size * IPV4_BYTES)
                         peers.forEach { reply.put(it.address.address) }
                         socket.send(DatagramPacket(reply.array(), reply.capacity(), peer))
+                        trace?.record("TX", session) {
+                            "DIRECTORY_PEERS src=${socket.localSocketAddress} dst=$peer peers=$peers"
+                        }
                     }
                 }
             }

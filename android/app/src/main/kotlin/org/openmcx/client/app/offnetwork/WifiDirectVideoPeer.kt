@@ -115,6 +115,7 @@ internal class WifiDirectVideoPeer(
                 val now = System.nanoTime()
                 if (directoryPeer != null && now - nextWatch >= 0) {
                     socket.sendTo(watch, directoryPeer)
+                    group?.record("TX") { "DIRECTORY_WATCH src=${socket.localSocketAddress} dst=$directoryPeer" }
                     nextWatch = now + if (refreshSubscription) WATCH_REFRESH_NANOS else POLL_NANOS
                 }
                 if (!socket.read(incoming)) continue
@@ -189,6 +190,7 @@ internal class WifiDirectVideoPeer(
         private val socket: DatagramSocket,
     ) : OffNetworkDatagramChannel {
         private val directory = AtomicReference<Directory?>()
+        private var lastTracedDestinations: List<InetSocketAddress>? = null
 
         suspend fun refreshDirectory(firstOnly: Boolean) {
             val context = currentCoroutineContext()
@@ -202,6 +204,7 @@ internal class WifiDirectVideoPeer(
                     val now = System.nanoTime()
                     if (now - nextOffer >= 0) {
                         socket.sendTo(lookup, lookupPeer)
+                        group?.record("TX") { "DIRECTORY_LOOKUP src=${socket.localSocketAddress} dst=$lookupPeer" }
                         nextOffer = now + WATCH_REFRESH_NANOS
                     }
                     if (!socket.read(packet) || packet.socketAddress != lookupPeer) continue
@@ -211,6 +214,9 @@ internal class WifiDirectVideoPeer(
                         .map { InetSocketAddress(it, port) }
                     val destinations = if (group != null) peers else listOf(lookupPeer) + peers
                     directory.set(Directory(destinations, System.nanoTime() + WATCH_EXPIRY_NANOS))
+                    group?.record("RX") {
+                        "DIRECTORY_PEERS src=$lookupPeer dst=${socket.localSocketAddress} peers=$destinations"
+                    }
                     if (firstOnly) return
                 }
             } catch (error: SocketException) {
@@ -219,15 +225,21 @@ internal class WifiDirectVideoPeer(
         }
 
         override fun send(message: ByteArray) {
-            if (directoryPeer == null) {
+            val destinations = if (directoryPeer == null) {
                 val route = checkNotNull(group)
-                val recipients = checkNotNull(route.directory).recipients(route.session, InetSocketAddress(localAddress, port))
-                for (peer in recipients) socket.sendTo(message, peer)
-                return
+                checkNotNull(route.directory).recipients(route.session, InetSocketAddress(localAddress, port))
+            } else {
+                val current = checkNotNull(directory.get())
+                if (System.nanoTime() - current.expiresAt >= 0) throw IOException("Video directory timed out")
+                current.peers
             }
-            val current = checkNotNull(directory.get())
-            if (System.nanoTime() - current.expiresAt >= 0) throw IOException("Video directory timed out")
-            for (peer in current.peers) socket.sendTo(message, peer)
+            for (peer in destinations) socket.sendTo(message, peer)
+            if (group?.trace?.enabled == true) {
+                if (lastTracedDestinations != destinations) {
+                    lastTracedDestinations = destinations
+                    group.record("TX") { "RTP_DESTINATIONS src=${socket.localSocketAddress} peers=$destinations" }
+                }
+            } else lastTracedDestinations = null
         }
 
         override suspend fun receive(onMessage: suspend (ByteArray) -> Unit): Unit =

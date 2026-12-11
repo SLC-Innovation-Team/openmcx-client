@@ -29,7 +29,7 @@ data class OffNetworkVideoGroupSession(
     val senderId: String,
     val mode: OffNetworkVideoGroupMode,
 ) {
-    internal val callId: Int get() = id.hashCode() and 0xffff
+    val callId: Int get() = id.hashCode() and 0xffff
 }
 
 /** Prototype Wi-Fi Direct signalling. Group announcements are modelled on TS 24.281 §9.3. */
@@ -151,9 +151,11 @@ class OffNetworkVideoGroupCall(
         ended[id] = nowMs + REMOTE_TIMEOUT_MS
     }
 
-    private companion object {
-        const val ANNOUNCE_INTERVAL_MS = 1_000L
-        const val REMOTE_TIMEOUT_MS = 4_000L
+    companion object {
+        private const val ANNOUNCE_INTERVAL_MS = 1_000L
+        private const val REMOTE_TIMEOUT_MS = 4_000L
+
+        fun decodeEnd(bytes: ByteArray): OffNetworkVideoGroupSession? = GroupVideoEnd.decode(bytes)
     }
 }
 

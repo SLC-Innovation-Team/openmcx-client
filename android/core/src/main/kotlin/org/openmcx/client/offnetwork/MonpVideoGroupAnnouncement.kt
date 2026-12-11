@@ -37,10 +37,11 @@ object MonpVideoGroupAnnouncement {
     private const val MEDIA = "m=video $OFF_NETWORK_VIDEO_PORT RTP/AVP 96"
     private const val H264 = "a=rtpmap:96 H264/90000"
 
-    internal class Received(
+    class Received(
         val session: OffNetworkVideoGroupSession,
         val confirmMode: Boolean,
         val coordinatorAddress: Inet4Address?,
+        val sdp: String,
     )
 
     internal fun encode(
@@ -78,7 +79,7 @@ object MonpVideoGroupAnnouncement {
         return MonpVideoCarrier.wrap(announcement.encodeForType(videoAnnouncementType))
     }
 
-    internal fun decode(message: ByteArray): Received? {
+    fun decode(message: ByteArray): Received? {
         val payload = MonpVideoCarrier.unwrap(message, videoAnnouncementType) ?: return null
         val announcement = MonpGroupCallAnnouncement.decodeForType(payload, videoAnnouncementType) ?: return null
         val sdp = announcement.sdp.lines()
@@ -95,7 +96,7 @@ object MonpVideoGroupAnnouncement {
             if (origin.size != 6 || origin[3] != "IN" || origin[4] != "IP4") return null
             coordinatorAddress(origin[5]) ?: return null
         } else null
-        return Received(session, announcement.confirmMode, coordinator)
+        return Received(session, announcement.confirmMode, coordinator, announcement.sdp)
     }
 
     internal fun coordinatorAddress(text: String): Inet4Address? {

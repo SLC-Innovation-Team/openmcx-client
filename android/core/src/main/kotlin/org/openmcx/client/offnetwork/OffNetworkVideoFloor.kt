@@ -91,6 +91,14 @@ class OffNetworkVideoFloor(
         }
     }
 
+    fun describe(bytes: ByteArray): String? = when (val message = decode(bytes)) {
+        is Message.Request -> "FLOOR_REQUEST token=${message.token} renewalMs=${message.renewalMs}"
+        is Message.Release -> "FLOOR_RELEASE token=${message.token}"
+        is Message.State -> "FLOOR_STATE revision=${message.revision}" +
+            " holder=${message.holder?.address ?: "-"} token=${message.holder?.token ?: "-"}"
+        null -> null
+    }
+
     private fun sendRequest(nowMs: Long): ByteArray {
         val request = Message.Request(checkNotNull(requested), localUser, nowMs)
         return if (isArbitrator) handleRequest(request, localAddress, nowMs) else encode(request)

@@ -11,6 +11,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +28,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -185,7 +187,11 @@ class WifiDirectVideoPeerTest {
         val session = checkNotNull(initiatorCall.active).id
         val coordinator = checkNotNull(participantCall.coordinatorAddress)
         assertEquals(initiatorIp, coordinator)
-        val directory = WifiDirectVideoDirectory(coordinator, directoryPort, port)
+        val initiatorLogs = ConcurrentLinkedQueue<String>()
+        val participantLogs = ConcurrentLinkedQueue<String>()
+        val initiatorTrace = OffNetworkVideoSignallingTrace { initiatorLogs.add(it) }.also { it.configure(true) }
+        val participantTrace = OffNetworkVideoSignallingTrace { participantLogs.add(it) }.also { it.configure(true) }
+        val directory = WifiDirectVideoDirectory(coordinator, directoryPort, port, initiatorTrace)
         directory.setSession(session)
         val server = launch { directory.serve() }
         val initiatorFloor = OffNetworkVideoFloor(session, "initiator", initiatorAddress, initiatorAddress)
@@ -194,8 +200,8 @@ class WifiDirectVideoPeerTest {
         participantFloor.receive(initialGrant, initiatorAddress, 30)
         assertEquals(initiatorAddress, participantFloor.snapshot(31).holder?.address)
         val source = AtomicReference(initiatorIp)
-        val initiatorRoute = WifiDirectVideoDirectory.Route(session, coordinator, directory, source::get, directoryPort)
-        val participantRoute = WifiDirectVideoDirectory.Route(session, coordinator, null, source::get, directoryPort)
+        val initiatorRoute = WifiDirectVideoDirectory.Route(session, coordinator, directory, source::get, directoryPort, initiatorTrace)
+        val participantRoute = WifiDirectVideoDirectory.Route(session, coordinator, null, source::get, directoryPort, participantTrace)
         try {
             withTimeout(5_000) {
                 val received = Channel<ByteArray>(Channel.CONFLATED)
@@ -234,6 +240,11 @@ class WifiDirectVideoPeerTest {
                     viewer.cancelAndJoin()
                 }
             }
+            assertTrue(participantLogs.any { it.startsWith("TX session=$session DIRECTORY_WATCH") })
+            assertTrue(initiatorLogs.any { it.startsWith("RX session=$session DIRECTORY_LOOKUP") })
+            assertTrue(participantLogs.any { it.startsWith("RX session=$session DIRECTORY_PEERS") && "$initiatorAddress:$port" in it })
+            assertTrue(initiatorLogs.any { it.startsWith("TX session=$session RTP_DESTINATIONS") && "$participantAddress:$port" in it })
+            assertTrue(participantLogs.any { it.startsWith("TX session=$session RTP_DESTINATIONS") && "$initiatorAddress:$port" in it })
         } finally {
             server.cancelAndJoin()
         }

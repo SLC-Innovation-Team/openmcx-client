@@ -12,7 +12,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -26,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import java.io.IOException
@@ -43,9 +46,11 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import org.openmcx.client.app.BuildConfig
 import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
 import org.openmcx.client.app.offnetwork.OffNetworkMonpSignalling
 import org.openmcx.client.app.offnetwork.OffNetworkTransport
+import org.openmcx.client.app.offnetwork.OffNetworkVideoSignallingTrace
 import org.openmcx.client.app.offnetwork.WifiDirectVideoDirectory
 import org.openmcx.client.offnetwork.MonpVideoCarrier
 import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_GROUP
@@ -73,9 +78,11 @@ internal fun OffNetworkGroupVideoPanel(
         Channel<GroupVideoEvent>(Channel.BUFFERED)
     }
     val media = remember(events) { AtomicReference<VideoFloorMedia?>() }
+    val trace = remember(events) { OffNetworkVideoSignallingTrace() }
     val directory = remember(events) {
-        WifiDirectVideoDirectory(InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address)
+        WifiDirectVideoDirectory(InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address, trace = trace)
     }
+    var traceEnabled by remember(events) { mutableStateOf(false) }
     var ready by remember(events) { mutableStateOf(false) }
     var active by remember(events) { mutableStateOf<OffNetworkVideoGroupSession?>(null) }
     var acceptedUsers by remember(events) { mutableStateOf(emptySet<String>()) }
@@ -120,20 +127,25 @@ internal fun OffNetworkGroupVideoPanel(
                 val call = OffNetworkVideoGroupCall(groupId, senderId, localAddress)
                 transport.openGroup(group, OFF_NETWORK_VIDEO_GROUP_END_PORT).use { endChannel ->
                     coroutineScope {
-                        launch { monp.receive { events.send(GroupVideoEvent.Packet(it)) } }
+                        launch {
+                            monp.receiveFrom { source, bytes ->
+                                val address = source.hostAddress ?: return@receiveFrom
+                                events.send(GroupVideoEvent.Packet(bytes, address))
+                            }
+                        }
                         launch {
                             endChannel.receiveFrom { source, bytes ->
+                                val address = source.hostAddress ?: return@receiveFrom
                                 when {
                                     OffNetworkVideoFloor.isFloorMessage(bytes) -> {
-                                        val address = source.hostAddress ?: return@receiveFrom
                                         events.send(GroupVideoEvent.FloorPacket(bytes, address))
                                     }
-                                    !MonpVideoCarrier.matches(bytes) -> events.send(GroupVideoEvent.Packet(bytes))
+                                    !MonpVideoCarrier.matches(bytes) -> events.send(GroupVideoEvent.Packet(bytes, address))
                                 }
                             }
                         }
                         withContext(Dispatchers.Main) { ready = true }
-                        runGroupVideoCall(monp, endChannel, call, events, media, directory, createFloor = { id, coordinator ->
+                        runGroupVideoCall(monp, endChannel, call, events, media, directory, trace, createFloor = { id, coordinator ->
                             OffNetworkVideoFloor(id, senderId, localAddress, checkNotNull(coordinator.hostAddress))
                         }) { session, accepted, floorState ->
                             withContext(Dispatchers.Main) {
@@ -164,6 +176,15 @@ internal fun OffNetworkGroupVideoPanel(
         }
     }
 
+    if (BuildConfig.DEBUG) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = traceEnabled, onCheckedChange = {
+                trace.configure(it)
+                traceEnabled = it
+            })
+            Text("Trace signalling")
+        }
+    }
     val session = active
     if (session == null) {
         OutlinedButton(enabled = ready, onClick = { showSetup = true }) { Text("Start group video") }
@@ -221,7 +242,7 @@ internal fun OffNetworkGroupVideoPanel(
                     media.get()?.takeIf {
                         it.session == session.id && SystemClock.elapsedRealtime() < it.sourceUntilMs
                     }?.source
-                })
+                }, trace = trace)
             } else null
             DirectVideoDialog(
                 mode = groupVideoTransports.first { it.groupMode == session.mode },
@@ -306,7 +327,7 @@ private sealed interface GroupVideoEvent {
     data class Start(val mode: OffNetworkVideoGroupMode) : GroupVideoEvent
     data class Stop(val id: UUID) : GroupVideoEvent
     data class Accept(val id: UUID) : GroupVideoEvent
-    data class Packet(val bytes: ByteArray) : GroupVideoEvent
+    data class Packet(val bytes: ByteArray, val source: String) : GroupVideoEvent
     data class FloorPacket(val bytes: ByteArray, val source: String) : GroupVideoEvent
     data class RequestFloor(val id: UUID) : GroupVideoEvent
     data class ReleaseFloor(val id: UUID) : GroupVideoEvent
@@ -322,6 +343,7 @@ private suspend fun runGroupVideoCall(
     events: Channel<GroupVideoEvent>,
     media: AtomicReference<VideoFloorMedia?>,
     directory: WifiDirectVideoDirectory,
+    trace: OffNetworkVideoSignallingTrace,
     createFloor: (UUID, Inet4Address) -> OffNetworkVideoFloor,
     onState: suspend (OffNetworkVideoGroupSession?, Set<String>, VideoFloorUi) -> Unit,
 ) = coroutineScope {
@@ -329,6 +351,7 @@ private suspend fun runGroupVideoCall(
     var servingDirectory: Job? = null
     var nextFloorAtMs: Long? = null
     var floorUi = VideoFloorUi()
+    val localAddress = checkNotNull(directory.localAddress.hostAddress)
     while (true) {
         val event = select<GroupVideoEvent> {
             events.onReceive { it }
@@ -346,8 +369,15 @@ private suspend fun runGroupVideoCall(
             is GroupVideoEvent.Start -> call.start(event.mode, now, System.currentTimeMillis() / 1000)
             is GroupVideoEvent.Stop -> call.stop(event.id, now)
             is GroupVideoEvent.Accept -> call.accept(event.id, now)
-            is GroupVideoEvent.Packet -> call.receive(event.bytes, now)
-            GroupVideoEvent.Timer -> call.onTimer(now)
+            is GroupVideoEvent.Packet -> {
+                trace.group("RX", event.source, event.bytes, previous)
+                call.receive(event.bytes, now)
+            }
+            GroupVideoEvent.Timer -> call.onTimer(now).also {
+                if (previous != null && call.active == null) {
+                    trace.record("LOCAL", previous.id) { "SESSION_EXPIRED" }
+                }
+            }
             else -> null
         }
         val session = call.active
@@ -362,9 +392,18 @@ private suspend fun runGroupVideoCall(
             nextFloorAtMs = if (floor != null) now else null
         }
         val floorOutgoing = when (event) {
-            is GroupVideoEvent.RequestFloor -> if (event.id == session?.id) floor?.request(now) else null
-            is GroupVideoEvent.ReleaseFloor -> if (event.id == session?.id) floor?.release(now) else null
-            is GroupVideoEvent.FloorPacket -> floor?.receive(event.bytes, event.source, now)
+            is GroupVideoEvent.RequestFloor -> if (event.id == session?.id) {
+                trace.record("LOCAL", event.id) { "FLOOR_REQUEST by=$localAddress" }
+                floor?.request(now)
+            } else null
+            is GroupVideoEvent.ReleaseFloor -> if (event.id == session?.id) {
+                trace.record("LOCAL", event.id) { "FLOOR_RELEASE by=$localAddress" }
+                floor?.release(now)
+            } else null
+            is GroupVideoEvent.FloorPacket -> {
+                trace.floor("RX", event.source, event.bytes, session?.id, floor)
+                floor?.receive(event.bytes, event.source, now)
+            }
             GroupVideoEvent.FloorTimer -> {
                 nextFloorAtMs = now + OffNetworkVideoFloor.TICK_MS
                 floor?.onTimer(now)
@@ -380,6 +419,16 @@ private suspend fun runGroupVideoCall(
             coordinator,
         )
         val currentMedia = media.get()
+        if (session != null && holder != floorUi.holder) {
+            trace.record("LOCAL", session.id) {
+                when {
+                    holder != null -> "FLOOR_GRANTED holder=${holder.address} token=${holder.token}"
+                    currentMedia?.session == session.id && now >= currentMedia.sourceUntilMs ->
+                        "FLOOR_EXPIRED holder=${currentMedia.source.hostAddress}"
+                    else -> "FLOOR_FREE"
+                }
+            }
+        }
         media.set(if (session != null && snapshot != null && holder != null) {
             val source = if (currentMedia?.session == session.id && currentMedia.token == holder.token) {
                 currentMedia.source
@@ -387,10 +436,18 @@ private suspend fun runGroupVideoCall(
             source?.let { VideoFloorMedia(session.id, holder.token, it, snapshot.sourceUntilMs, snapshot.transmitUntilMs) }
         } else null)
         if (outgoing != null) {
-            if (MonpVideoCarrier.matches(outgoing)) monp.send(outgoing)
-            else repeat(3) { endChannel.send(outgoing) }
+            if (MonpVideoCarrier.matches(outgoing)) {
+                monp.send(outgoing)
+                trace.group("TX", localAddress, outgoing, session)
+            } else repeat(3) {
+                endChannel.send(outgoing)
+                trace.group("TX", localAddress, outgoing, previous)
+            }
         }
-        if (floorOutgoing != null) endChannel.send(floorOutgoing)
+        if (floorOutgoing != null) {
+            endChannel.send(floorOutgoing)
+            trace.floor("TX", localAddress, floorOutgoing, session?.id, floor)
+        }
         if (session != previous || call.acceptedUsers != previousAccepted || currentUi != floorUi) {
             floorUi = currentUi
             onState(session, call.acceptedUsers, floorUi)

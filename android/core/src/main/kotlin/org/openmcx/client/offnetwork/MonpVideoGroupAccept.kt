@@ -9,7 +9,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 
 /** TS 24.281 §17.1.4 GROUP CALL ACCEPT for a basic MCVideo group call. */
-internal data class MonpVideoGroupAccept(val callId: Int, val groupId: String, val userId: String) {
+data class MonpVideoGroupAccept(val callId: Int, val groupId: String, val userId: String) {
     fun encode(): ByteArray {
         require(callId in 0..0xffff)
         val fields = listOf(groupId, userId).map { value -> value.encodeToByteArray() }
