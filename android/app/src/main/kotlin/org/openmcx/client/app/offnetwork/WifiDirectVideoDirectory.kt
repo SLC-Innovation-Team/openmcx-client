@@ -26,6 +26,7 @@ internal class WifiDirectVideoDirectory(
     private val port: Int = PORT,
     private val mediaPort: Int = OFF_NETWORK_VIDEO_PORT,
     private val trace: OffNetworkVideoSignallingTrace? = null,
+    private val capture: OffNetworkSignallingCapture? = null,
 ) {
     class Route(
         val session: UUID,
@@ -34,6 +35,7 @@ internal class WifiDirectVideoDirectory(
         val authorizedSource: () -> Inet4Address?,
         val port: Int = PORT,
         val trace: OffNetworkVideoSignallingTrace? = null,
+        val capture: OffNetworkSignallingCapture? = null,
     ) {
         val watch = header(WATCH, session).array()
         val lookup = header(LOOKUP, session).array()
@@ -105,6 +107,11 @@ internal class WifiDirectVideoDirectory(
                 val session = input.readUuid()
                 val active = registrations.get()?.takeIf { it.session == session } ?: continue
                 val peer = packet.socketAddress as InetSocketAddress
+                if (capture?.recording == true && (command == WATCH || command == LOOKUP)) {
+                    capture.record(
+                        OffNetworkSignallingCapture.Direction.RX, socket.localSocketAddress, peer, packet.data, packet.length,
+                    )
+                }
                 when (command) {
                     WATCH -> {
                         active.remotes[peer] = System.nanoTime()
@@ -116,6 +123,9 @@ internal class WifiDirectVideoDirectory(
                         val reply = header(PEERS, session, peers.size * IPV4_BYTES)
                         peers.forEach { reply.put(it.address.address) }
                         socket.send(DatagramPacket(reply.array(), reply.capacity(), peer))
+                        if (capture?.recording == true) {
+                            capture.record(OffNetworkSignallingCapture.Direction.TX, socket.localSocketAddress, peer, reply.array())
+                        }
                         trace?.record("TX", session) {
                             "DIRECTORY_PEERS src=${socket.localSocketAddress} dst=$peer peers=$peers"
                         }

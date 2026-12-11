@@ -13,15 +13,19 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import org.openmcx.client.offnetwork.MonpVideoCarrier
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_PORT
 
 /** A UDP multicast endpoint on the selected Wi-Fi Direct interface. */
 internal class OffNetworkMulticastSocket(
     network: NetworkInterface,
     address: InetAddress,
     port: Int,
+    private val capture: OffNetworkSignallingCapture? = null,
 ) : OffNetworkGroupDatagramChannel {
     private val ownAddresses = network.inetAddresses.toList().toSet()
     private val destination = InetSocketAddress(address, port)
+    private val captureSource = ownAddresses.filterIsInstance<Inet4Address>().firstOrNull()
     private val socket = MulticastSocket(null).also { multicast ->
         try {
             multicast.reuseAddress = true
@@ -51,6 +55,12 @@ internal class OffNetworkMulticastSocket(
 
     override fun send(message: ByteArray) {
         sender.send(DatagramPacket(message, message.size, destination))
+        if (capture?.recording == true && captureSource != null && isVideoSignalling(message)) {
+            capture.record(
+                OffNetworkSignallingCapture.Direction.TX,
+                InetSocketAddress(captureSource, sender.localPort), destination, message,
+            )
+        }
     }
 
     override suspend fun receiveFrom(onMessage: suspend (Inet4Address, ByteArray) -> Unit) {
@@ -64,9 +74,19 @@ internal class OffNetworkMulticastSocket(
                 continue
             }
             val source = packet.address as? Inet4Address ?: continue
-            if (source !in ownAddresses) onMessage(source, packet.data.copyOf(packet.length))
+            if (source !in ownAddresses) {
+                if (capture?.recording == true && packet.length > 0 && isVideoSignalling(packet.data)) {
+                    capture.record(
+                        OffNetworkSignallingCapture.Direction.RX, destination, packet.socketAddress, packet.data, packet.length,
+                    )
+                }
+                onMessage(source, packet.data.copyOf(packet.length))
+            }
         }
     }
+
+    private fun isVideoSignalling(bytes: ByteArray): Boolean =
+        destination.port != OFF_NETWORK_MONP_PORT || MonpVideoCarrier.matches(bytes)
 
     override fun close() {
         sender.close()

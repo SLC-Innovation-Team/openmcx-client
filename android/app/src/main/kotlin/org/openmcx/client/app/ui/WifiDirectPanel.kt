@@ -47,6 +47,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import java.net.Inet4Address
 import java.net.InetAddress
+import org.openmcx.client.app.BuildConfig
+import org.openmcx.client.app.offnetwork.OffNetworkSignallingCapture
 import org.openmcx.client.app.offnetwork.WifiDirectOffNetworkTransport
 import org.openmcx.client.app.offnetwork.WifiDirectVideoPeer
 import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_PORT
@@ -57,6 +59,7 @@ import org.openmcx.client.offnetwork.OffNetworkProfile
 internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
     val context = LocalContext.current.applicationContext
     val wifiDirect = remember(context) { WifiDirectController(context) }
+    val capture = remember { if (BuildConfig.DEBUG) OffNetworkSignallingCapture() else null }
     val permissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { wifiDirect.discover() }
@@ -99,12 +102,13 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                 }
             }
         }
+        if (capture != null && profile != null) OffNetworkCapturePanel(capture, canStart = wifiDirect.link != null)
         wifiDirect.link?.let { link ->
             // A re-formed group can reuse the same interface name and address.
             key(link) {
                 WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
                 if (profile != null) {
-                    val transport = remember(context, link) { WifiDirectOffNetworkTransport(context, link.interfaceName) }
+                    val transport = remember(context, link) { WifiDirectOffNetworkTransport(context, link.interfaceName, capture) }
                     val monp = rememberOffNetworkMonp(transport)
                     if (monp != null) MonpCallPanel(transport, profile, monp.voice)
                     val owner = link.ownerAddress as? Inet4Address
@@ -126,7 +130,7 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                         }
                         OffNetworkVideoButton(mediaLock, openVideoChannel)
                         if (monp != null) OffNetworkGroupVideoPanel(
-                            transport, profile, monp.video, mediaLock, openVideoChannel,
+                            transport, profile, monp.video, mediaLock, openVideoChannel, capture,
                         )
                     }
                 }

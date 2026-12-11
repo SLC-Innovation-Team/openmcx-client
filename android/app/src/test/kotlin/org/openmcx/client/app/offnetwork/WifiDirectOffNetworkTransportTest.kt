@@ -32,6 +32,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_PORT
+import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_GROUP_END_PORT
+import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_PORT
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -100,8 +103,61 @@ class WifiDirectOffNetworkTransportTest {
         }
     }
 
-    private fun transport() = WifiDirectOffNetworkTransport(
-        RuntimeEnvironment.getApplication(), NetworkInterface.getByInetAddress(local).name,
+    @Test fun captureKeepsMulticastVideoSignallingAndItsRealSourcePort() = runBlocking {
+        val capture = OffNetworkSignallingCapture().also { it.start() }
+        val transport = transport(capture)
+        val announce = byteArrayOf(0x16, 0x82.toByte(), 0, 0x33)
+        val accept = byteArrayOf(0x16, 0x83.toByte(), 0, 0x33)
+        val floor = "OMF1".encodeToByteArray()
+        val destination = InetSocketAddress(group, OFF_NETWORK_MONP_PORT)
+        val network = NetworkInterface.getByInetAddress(local)
+        val peer = InetAddress.getByName("127.0.0.2")
+        val (sourcePort, peerPort) = transport.openGroup(group, OFF_NETWORK_MONP_PORT).use { endpoint ->
+            val sentFromPort = MulticastSocket(null).use { monitor ->
+                monitor.reuseAddress = true
+                monitor.bind(destination)
+                monitor.joinGroup(destination, network)
+                monitor.soTimeout = 3000
+                endpoint.send(announce)
+                val packet = DatagramPacket(ByteArray(32), 32)
+                monitor.receive(packet)
+                assertArrayEquals(announce, packet.data.copyOf(packet.length))
+                packet.port
+            }
+            endpoint.send(byteArrayOf(0x01))
+            val packets = Channel<ByteArray>(Channel.UNLIMITED)
+            val receiver = launch(Dispatchers.IO) { endpoint.receive { packets.send(it) } }
+            try {
+                val receivedFromPort = MulticastSocket(InetSocketAddress(peer, 0)).use { sender ->
+                    sender.networkInterface = network
+                    sender.send(DatagramPacket(accept, accept.size, destination))
+                    sender.localPort
+                }
+                assertArrayEquals(accept, withTimeout(3_000) { packets.receive() })
+                sentFromPort to receivedFromPort
+            } finally {
+                receiver.cancelAndJoin()
+            }
+        }
+        transport.openGroup(group, OFF_NETWORK_VIDEO_GROUP_END_PORT).use { it.send(floor) }
+        transport.openGroup(group, OFF_NETWORK_VIDEO_PORT).use { it.send(byteArrayOf(0x80.toByte())) }
+
+        val packets = capture.stop().packets
+        assertEquals(3, packets.size)
+        assertArrayEquals(announce, packets[0].payload)
+        assertEquals(InetSocketAddress(local, sourcePort), packets[0].source)
+        assertEquals(destination, packets[0].destination)
+        assertEquals(OffNetworkSignallingCapture.Direction.TX, packets[0].direction)
+        assertArrayEquals(accept, packets[1].payload)
+        assertEquals(InetSocketAddress(peer, peerPort), packets[1].source)
+        assertEquals(destination, packets[1].destination)
+        assertEquals(OffNetworkSignallingCapture.Direction.RX, packets[1].direction)
+        assertArrayEquals(floor, packets[2].payload)
+        assertEquals(OFF_NETWORK_VIDEO_GROUP_END_PORT, packets[2].destination.port)
+    }
+
+    private fun transport(capture: OffNetworkSignallingCapture? = null) = WifiDirectOffNetworkTransport(
+        RuntimeEnvironment.getApplication(), NetworkInterface.getByInetAddress(local).name, capture,
     )
 
     private fun freePort(): Int = DatagramSocket(0).use { it.localPort }

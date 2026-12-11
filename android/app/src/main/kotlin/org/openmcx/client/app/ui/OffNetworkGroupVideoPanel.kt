@@ -49,6 +49,7 @@ import kotlinx.coroutines.withContext
 import org.openmcx.client.app.BuildConfig
 import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
 import org.openmcx.client.app.offnetwork.OffNetworkMonpSignalling
+import org.openmcx.client.app.offnetwork.OffNetworkSignallingCapture
 import org.openmcx.client.app.offnetwork.OffNetworkTransport
 import org.openmcx.client.app.offnetwork.OffNetworkVideoSignallingTrace
 import org.openmcx.client.app.offnetwork.WifiDirectVideoDirectory
@@ -70,6 +71,7 @@ internal fun OffNetworkGroupVideoPanel(
     monp: OffNetworkMonpSignalling.Endpoint,
     mediaLock: Mutex,
     openChannel: OpenOffNetworkVideoChannel,
+    capture: OffNetworkSignallingCapture?,
 ) {
     val context = LocalContext.current
     val senderId = profile.identity.id
@@ -80,7 +82,11 @@ internal fun OffNetworkGroupVideoPanel(
     val media = remember(events) { AtomicReference<VideoFloorMedia?>() }
     val trace = remember(events) { OffNetworkVideoSignallingTrace() }
     val directory = remember(events) {
-        WifiDirectVideoDirectory(InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address, trace = trace)
+        WifiDirectVideoDirectory(
+            InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address,
+            trace = trace,
+            capture = capture,
+        )
     }
     var traceEnabled by remember(events) { mutableStateOf(false) }
     var ready by remember(events) { mutableStateOf(false) }
@@ -242,7 +248,7 @@ internal fun OffNetworkGroupVideoPanel(
                     media.get()?.takeIf {
                         it.session == session.id && SystemClock.elapsedRealtime() < it.sourceUntilMs
                     }?.source
-                }, trace = trace)
+                }, trace = trace, capture = capture)
             } else null
             DirectVideoDialog(
                 mode = groupVideoTransports.first { it.groupMode == session.mode },

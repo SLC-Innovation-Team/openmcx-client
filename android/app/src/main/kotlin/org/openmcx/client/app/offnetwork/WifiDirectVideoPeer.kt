@@ -115,6 +115,10 @@ internal class WifiDirectVideoPeer(
                 val now = System.nanoTime()
                 if (directoryPeer != null && now - nextWatch >= 0) {
                     socket.sendTo(watch, directoryPeer)
+                    val capture = group?.capture
+                    if (capture?.recording == true) {
+                        capture.record(OffNetworkSignallingCapture.Direction.TX, socket.localSocketAddress, directoryPeer, watch)
+                    }
                     group?.record("TX") { "DIRECTORY_WATCH src=${socket.localSocketAddress} dst=$directoryPeer" }
                     nextWatch = now + if (refreshSubscription) WATCH_REFRESH_NANOS else POLL_NANOS
                 }
@@ -197,6 +201,7 @@ internal class WifiDirectVideoPeer(
             val packet = videoPacket()
             val lookupPeer = checkNotNull(directoryPeer)
             val lookup = group?.lookup ?: DIRECT_OFFER
+            val capture = group?.capture
             var nextOffer = System.nanoTime()
             try {
                 while (true) {
@@ -204,12 +209,20 @@ internal class WifiDirectVideoPeer(
                     val now = System.nanoTime()
                     if (now - nextOffer >= 0) {
                         socket.sendTo(lookup, lookupPeer)
+                        if (capture?.recording == true) {
+                            capture.record(OffNetworkSignallingCapture.Direction.TX, socket.localSocketAddress, lookupPeer, lookup)
+                        }
                         group?.record("TX") { "DIRECTORY_LOOKUP src=${socket.localSocketAddress} dst=$lookupPeer" }
                         nextOffer = now + WATCH_REFRESH_NANOS
                     }
                     if (!socket.read(packet) || packet.socketAddress != lookupPeer) continue
                     val addresses = (if (group != null) group.peers(packet) else packet.addresses(DIRECT_PEERS))
                         ?: continue
+                    if (capture?.recording == true) {
+                        capture.record(
+                            OffNetworkSignallingCapture.Direction.RX, socket.localSocketAddress, lookupPeer, packet.data, packet.length,
+                        )
+                    }
                     val peers = addresses.filter { it != localAddress && (group != null || it != lookupPeer.address) }
                         .map { InetSocketAddress(it, port) }
                     val destinations = if (group != null) peers else listOf(lookupPeer) + peers

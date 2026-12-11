@@ -10,10 +10,13 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicBoolean
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_PORT
+import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_GROUP_END_PORT
 
 internal class WifiDirectOffNetworkTransport(
     context: Context,
     private val interfaceName: String,
+    private val capture: OffNetworkSignallingCapture? = null,
 ) : OffNetworkTransport {
     private val multicastLock by lazy {
         val wifi = context.getSystemService(WifiManager::class.java) ?: throw IOException("Wi-Fi service unavailable")
@@ -30,7 +33,10 @@ internal class WifiDirectOffNetworkTransport(
         val lock = multicastLock
         lock.acquire()
         val socket = try {
-            OffNetworkMulticastSocket(network, address, port)
+            OffNetworkMulticastSocket(
+                network, address, port,
+                capture.takeIf { port == OFF_NETWORK_MONP_PORT || port == OFF_NETWORK_VIDEO_GROUP_END_PORT },
+            )
         } catch (failure: Exception) {
             lock.release()
             throw failure

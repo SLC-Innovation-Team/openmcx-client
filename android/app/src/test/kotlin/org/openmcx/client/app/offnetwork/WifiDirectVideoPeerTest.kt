@@ -191,7 +191,9 @@ class WifiDirectVideoPeerTest {
         val participantLogs = ConcurrentLinkedQueue<String>()
         val initiatorTrace = OffNetworkVideoSignallingTrace { initiatorLogs.add(it) }.also { it.configure(true) }
         val participantTrace = OffNetworkVideoSignallingTrace { participantLogs.add(it) }.also { it.configure(true) }
-        val directory = WifiDirectVideoDirectory(coordinator, directoryPort, port, initiatorTrace)
+        val initiatorCapture = OffNetworkSignallingCapture().also { it.start() }
+        val participantCapture = OffNetworkSignallingCapture().also { it.start() }
+        val directory = WifiDirectVideoDirectory(coordinator, directoryPort, port, initiatorTrace, initiatorCapture)
         directory.setSession(session)
         val server = launch { directory.serve() }
         val initiatorFloor = OffNetworkVideoFloor(session, "initiator", initiatorAddress, initiatorAddress)
@@ -200,8 +202,12 @@ class WifiDirectVideoPeerTest {
         participantFloor.receive(initialGrant, initiatorAddress, 30)
         assertEquals(initiatorAddress, participantFloor.snapshot(31).holder?.address)
         val source = AtomicReference(initiatorIp)
-        val initiatorRoute = WifiDirectVideoDirectory.Route(session, coordinator, directory, source::get, directoryPort, initiatorTrace)
-        val participantRoute = WifiDirectVideoDirectory.Route(session, coordinator, null, source::get, directoryPort, participantTrace)
+        val initiatorRoute = WifiDirectVideoDirectory.Route(
+            session, coordinator, directory, source::get, directoryPort, initiatorTrace, initiatorCapture,
+        )
+        val participantRoute = WifiDirectVideoDirectory.Route(
+            session, coordinator, null, source::get, directoryPort, participantTrace, participantCapture,
+        )
         try {
             withTimeout(5_000) {
                 val received = Channel<ByteArray>(Channel.CONFLATED)
@@ -245,6 +251,20 @@ class WifiDirectVideoPeerTest {
             assertTrue(participantLogs.any { it.startsWith("RX session=$session DIRECTORY_PEERS") && "$initiatorAddress:$port" in it })
             assertTrue(initiatorLogs.any { it.startsWith("TX session=$session RTP_DESTINATIONS") && "$participantAddress:$port" in it })
             assertTrue(participantLogs.any { it.startsWith("TX session=$session RTP_DESTINATIONS") && "$initiatorAddress:$port" in it })
+            val participantPackets = participantCapture.stop().packets
+            val initiatorPackets = initiatorCapture.stop().packets
+            val lookup = participantPackets.first { it.payload.copyOf(4).decodeToString() == "OVL1" }
+            assertEquals(OffNetworkSignallingCapture.Direction.TX, lookup.direction)
+            assertEquals(InetSocketAddress(participantIp, port), lookup.source)
+            assertEquals(InetSocketAddress(initiatorIp, directoryPort), lookup.destination)
+            val receivedLookup = initiatorPackets.first { it.payload.copyOf(4).decodeToString() == "OVL1" }
+            assertEquals(OffNetworkSignallingCapture.Direction.RX, receivedLookup.direction)
+            assertEquals(lookup.source, receivedLookup.source)
+            assertEquals(lookup.destination, receivedLookup.destination)
+            assertArrayEquals(lookup.payload, receivedLookup.payload)
+            assertTrue((initiatorPackets + participantPackets).all {
+                it.source.port == directoryPort || it.destination.port == directoryPort
+            })
         } finally {
             server.cancelAndJoin()
         }
