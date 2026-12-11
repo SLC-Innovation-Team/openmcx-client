@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.InetAddresses
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -44,8 +45,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import java.net.Inet4Address
 import java.net.InetAddress
 import org.openmcx.client.app.offnetwork.WifiDirectOffNetworkTransport
+import org.openmcx.client.app.offnetwork.WifiDirectVideoPeer
+import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_PORT
+import kotlinx.coroutines.sync.Mutex
 import org.openmcx.client.offnetwork.OffNetworkProfile
 
 @Composable
@@ -101,6 +106,24 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                 if (profile != null) {
                     val transport = remember(context, link) { WifiDirectOffNetworkTransport(context, link.interfaceName) }
                     MonpCallPanel(transport, profile)
+                    val owner = link.ownerAddress as? Inet4Address
+                    if (link.isGroupOwner || owner != null) {
+                        val mediaLock = remember { Mutex() }
+                        val openVideoChannel: OpenOffNetworkVideoChannel = { mode, sending ->
+                            if (mode == DirectVideoTransport.MULTICAST) {
+                                val group = InetAddresses.parseNumericAddress("239.255.24.37") as Inet4Address
+                                transport.openGroup(group, OFF_NETWORK_VIDEO_PORT)
+                            } else {
+                                val local = InetAddresses.parseNumericAddress(transport.localIpv4Address) as Inet4Address
+                                val peer = WifiDirectVideoPeer(local, owner.takeUnless { link.isGroupOwner }, OFF_NETWORK_VIDEO_PORT)
+                                val direct = mode == DirectVideoTransport.DIRECT_MULTI_UNICAST
+                                val scope = this.takeIf { direct || mode == DirectVideoTransport.MULTI_UNICAST }
+                                peer.open(sending, multiUnicast = scope, direct = direct)
+                            }
+                        }
+                        OffNetworkVideoButton(mediaLock, openVideoChannel)
+                        OffNetworkGroupVideoPanel(transport, profile, mediaLock, openVideoChannel)
+                    }
                 }
             }
         }

@@ -42,7 +42,7 @@ private val PLAIN_MODES = setOf("private", "prearranged", "chat")
 
 /** A SurfaceView that reports its surface as it comes and goes. */
 @Composable
-private fun VideoSurface(modifier: Modifier, onSurface: (android.view.Surface?) -> Unit) = AndroidView(
+internal fun VideoSurface(modifier: Modifier, onSurface: (android.view.Surface?) -> Unit) = AndroidView(
     factory = { context ->
         SurfaceView(context).apply {
             holder.addCallback(object : SurfaceHolder.Callback {
