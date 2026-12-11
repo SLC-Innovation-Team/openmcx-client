@@ -4,7 +4,6 @@
 
 package org.openmcx.client.app.ui
 
-import android.net.InetAddresses
 import android.os.SystemClock
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -16,7 +15,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import java.io.IOException
-import java.net.Inet4Address
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
@@ -25,25 +23,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
-import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
+import org.openmcx.client.app.offnetwork.OffNetworkMonpSignalling
 import org.openmcx.client.app.offnetwork.OffNetworkTransport
 import org.openmcx.client.mcptt.LocalMedia
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.offnetwork.MonpBasicGroupCall
 import org.openmcx.client.offnetwork.MonpBasicGroupCall.State
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_GROUP
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_PORT
 import org.openmcx.client.offnetwork.OffNetworkProfile
 
-private const val DEMO_GROUP_ADDRESS = "239.255.24.37"
-private const val MONP_PORT = 8809
 private const val DEMO_AUDIO_PORT = 49_000
 private const val DEMO_FLOOR_PORT = 49_002
 private const val DEMO_MAX_DURATION_SECONDS = 120L
 
 @Composable
-internal fun MonpCallPanel(transport: OffNetworkTransport, profile: OffNetworkProfile) {
+internal fun MonpCallPanel(
+    transport: OffNetworkTransport,
+    profile: OffNetworkProfile,
+    monp: OffNetworkMonpSignalling.Endpoint,
+) {
     val groupId = profile.group.id
     val userId = profile.identity.id
-    val events = remember(transport, groupId, userId) { Channel<CallEvent>(Channel.BUFFERED) }
+    val events = remember(transport, monp, groupId, userId) { Channel<CallEvent>(Channel.BUFFERED) }
     var ready by remember(events) { mutableStateOf(false) }
     var state by remember(events) { mutableStateOf<State>(State.Idle) }
     var status by remember(events) { mutableStateOf("Opening MONP multicast…") }
@@ -54,18 +56,15 @@ internal fun MonpCallPanel(transport: OffNetworkTransport, profile: OffNetworkPr
                 val localAddress = transport.localIpv4Address
                 val call = MonpBasicGroupCall(groupId, userId, DEMO_MAX_DURATION_SECONDS, createSdp = {
                     val localMedia = LocalMedia(localAddress, DEMO_AUDIO_PORT, DEMO_FLOOR_PORT, McpttSdp.newFloorSsrc())
-                    McpttSdp.offNetworkGroup(localMedia, DEMO_GROUP_ADDRESS)
+                    McpttSdp.offNetworkGroup(localMedia, OFF_NETWORK_MONP_GROUP)
                 })
-                val multicastAddress = InetAddresses.parseNumericAddress(DEMO_GROUP_ADDRESS) as Inet4Address
-                transport.openGroup(multicastAddress, MONP_PORT).use { channel ->
-                    coroutineScope {
-                        launch { channel.receive { events.send(CallEvent.Packet(it)) } }
-                        withContext(Dispatchers.Main) {
-                            ready = true
-                            status = "MONP listening on $DEMO_GROUP_ADDRESS:$MONP_PORT"
-                        }
-                        runCall(channel, call, events) { next -> withContext(Dispatchers.Main) { state = next } }
+                coroutineScope {
+                    launch { monp.receive { events.send(CallEvent.Packet(it)) } }
+                    withContext(Dispatchers.Main) {
+                        ready = true
+                        status = "MONP listening on $OFF_NETWORK_MONP_GROUP:$OFF_NETWORK_MONP_PORT"
                     }
+                    runCall(monp, call, events) { next -> withContext(Dispatchers.Main) { state = next } }
                 }
             }
         } catch (error: IOException) {
@@ -104,7 +103,7 @@ private sealed interface CallEvent {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun runCall(
-    channel: OffNetworkDatagramChannel,
+    channel: OffNetworkMonpSignalling.Endpoint,
     call: MonpBasicGroupCall,
     events: Channel<CallEvent>,
     onState: suspend (State) -> Unit,

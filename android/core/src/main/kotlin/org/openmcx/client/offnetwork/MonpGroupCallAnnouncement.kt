@@ -21,7 +21,9 @@ data class MonpGroupCallAnnouncement(
     val confirmMode: Boolean = false,
     val probeResponse: Boolean = false,
 ) {
-    fun encode(): ByteArray {
+    fun encode(): ByteArray = encodeForType(TYPE)
+
+    internal fun encodeForType(type: Byte): ByteArray {
         require(callId in 0..0xffff && refreshIntervalMs in 1..0xffff)
         require(startTimeSeconds in 0..MAX_TIMESTAMP && lastTypeChangeSeconds in 0..MAX_TIMESTAMP)
         val elements = listOf(groupId, sdp, originatingUserId, lastTypeChangeUserId).map { value ->
@@ -30,7 +32,7 @@ data class MonpGroupCallAnnouncement(
         val length = FIXED_BYTES + elements.sumOf { 2 + it.size } +
             (if (confirmMode) 1 else 0) + (if (probeResponse) 1 else 0)
         return ByteBuffer.allocate(length).apply {
-            put(TYPE)
+            put(type)
             putShort(callId.toShort())
             put(BASIC_GROUP_CALL)
             putShort(refreshIntervalMs.toShort())
@@ -53,10 +55,12 @@ data class MonpGroupCallAnnouncement(
         private const val CONFIRM_MODE = 0x80
         private const val PROBE_RESPONSE = 0x81
 
-        fun decode(message: ByteArray): MonpGroupCallAnnouncement? {
+        fun decode(message: ByteArray): MonpGroupCallAnnouncement? = decodeForType(message, TYPE)
+
+        internal fun decodeForType(message: ByteArray, type: Byte): MonpGroupCallAnnouncement? {
             val input = ByteBuffer.wrap(message)
             try {
-                if (input.get() != TYPE) return null
+                if (input.get() != type) return null
                 val callId = input.short.toInt() and 0xffff
                 if (input.get() != BASIC_GROUP_CALL) return null
                 val refreshInterval = input.short.toInt() and 0xffff

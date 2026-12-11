@@ -91,6 +91,8 @@ internal fun DirectVideoDialog(
     mediaLock: Mutex,
     fixedRole: VideoRole? = null,
     title: String = "Direct video",
+    sessionDetails: String? = null,
+    onMediaReady: () -> Unit = {},
     onMediaFailure: (String) -> Unit = {},
     close: () -> Unit,
 ) {
@@ -113,7 +115,9 @@ internal fun DirectVideoDialog(
 
     LaunchedEffect(role) {
         val selected = role ?: return@LaunchedEffect
-        val trial = OffNetworkVideoTrial(video) { sending -> openChannel(mode, sending) }
+        val trial = OffNetworkVideoTrial(video) { sending ->
+            openChannel(mode, sending).also { onMediaReady() }
+        }
         val previousDecoded = video.decoded.get()
         video.lastError = null
         decoded = 0
@@ -184,6 +188,7 @@ internal fun DirectVideoDialog(
         MaterialSurface(shape = MaterialTheme.shapes.large) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(title, style = MaterialTheme.typography.titleLarge)
+                sessionDetails?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 if (role == null) {
                     DirectVideoTransport.entries.forEach { option ->
                         FilterChip(

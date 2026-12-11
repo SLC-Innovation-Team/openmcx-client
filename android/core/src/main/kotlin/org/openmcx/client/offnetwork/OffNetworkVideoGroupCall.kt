@@ -14,7 +14,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 const val OFF_NETWORK_VIDEO_PORT = 49_004
-const val OFF_NETWORK_VIDEO_GROUP_SIGNALLING_PORT = 49_006
+const val OFF_NETWORK_VIDEO_GROUP_END_PORT = 49_006
 
 enum class OffNetworkVideoGroupMode(val wireName: String) {
     MULTICAST("multicast"),
@@ -27,32 +27,51 @@ data class OffNetworkVideoGroupSession(
     val groupId: String,
     val senderId: String,
     val mode: OffNetworkVideoGroupMode,
-)
+) {
+    internal val callId: Int get() = id.hashCode() and 0xffff
+}
 
 /** Prototype Wi-Fi Direct signalling. Group announcements are modelled on TS 24.281 §9.3. */
-class OffNetworkVideoGroupCall(private val groupId: String, private val localUserId: String) {
+class OffNetworkVideoGroupCall(
+    private val groupId: String,
+    private val localUserId: String,
+    private val localIpv4Address: String,
+) {
     var active: OffNetworkVideoGroupSession? = null
         private set
     var nextTimerAtMs: Long? = null
         private set
+    var acceptedUsers: Set<String> = emptySet()
+        private set
 
+    private var confirmMode = false
     private val ended = LinkedHashMap<UUID, Long>()
+    private var localAnnouncement: ByteArray? = null
 
-    fun start(mode: OffNetworkVideoGroupMode, nowMs: Long): ByteArray? {
+    fun start(mode: OffNetworkVideoGroupMode, nowMs: Long, utcSeconds: Long): ByteArray? {
         expireRemote(nowMs)
         if (active != null) return null
         val session = OffNetworkVideoGroupSession(UUID.randomUUID(), groupId, localUserId, mode)
-        val message = GroupVideoMessage(session).encode()
+        val message = MonpVideoGroupAnnouncement.encode(session, localIpv4Address, ANNOUNCE_INTERVAL_MS.toInt(), utcSeconds)
+        localAnnouncement = message
+        confirmMode = true
         active = session
         nextTimerAtMs = nowMs + ANNOUNCE_INTERVAL_MS
         return message
+    }
+
+    fun accept(id: UUID, nowMs: Long): ByteArray? {
+        expireRemote(nowMs)
+        val session = active?.takeIf { it.id == id && it.senderId != localUserId } ?: return null
+        if (!confirmMode) return null
+        return MonpVideoGroupAccept(session.callId, session.groupId, localUserId).encode()
     }
 
     fun stop(id: UUID, nowMs: Long): ByteArray? {
         val session = active?.takeIf { it.id == id && it.senderId == localUserId } ?: return null
         rememberEnd(session.id, nowMs)
         clear()
-        return GroupVideoMessage(session, ended = true).encode()
+        return GroupVideoEnd(session).encode()
     }
 
     fun onTimer(nowMs: Long): ByteArray? {
@@ -63,18 +82,30 @@ class OffNetworkVideoGroupCall(private val groupId: String, private val localUse
             return null
         }
         nextTimerAtMs = nowMs + ANNOUNCE_INTERVAL_MS
-        return GroupVideoMessage(session).encode()
+        return checkNotNull(localAnnouncement)
     }
 
     /** Returns an END if a simultaneous start caused the local session to yield. */
     fun receive(bytes: ByteArray, nowMs: Long): ByteArray? {
-        val message = GroupVideoMessage.decode(bytes) ?: return null
-        val session = message.session
+        val carrier = MonpVideoCarrier.matches(bytes)
+        val announcement = if (carrier) MonpVideoGroupAnnouncement.decode(bytes) else null
+        if (carrier && announcement == null) {
+            val accept = MonpVideoGroupAccept.decode(bytes) ?: return null
+            val session = active ?: return null
+            if (session.senderId == localUserId && accept.callId == session.callId &&
+                accept.groupId == session.groupId && accept.userId != localUserId
+            ) {
+                acceptedUsers = acceptedUsers + accept.userId
+            }
+            return null
+        }
+
+        val session = (announcement?.session ?: GroupVideoEnd.decode(bytes)) ?: return null
         if (session.groupId != groupId || session.senderId == localUserId) return null
         expireRemote(nowMs)
         ended.entries.removeAll { it.value <= nowMs }
         val current = active
-        if (message.ended) {
+        if (announcement == null) {
             if (current?.id == session.id && current != session) return null
             rememberEnd(session.id, nowMs)
             if (current == session) clear()
@@ -87,6 +118,7 @@ class OffNetworkVideoGroupCall(private val groupId: String, private val localUse
         if (current != null && current.id < session.id) return null
         val release = current?.let { stop(it.id, nowMs) }
         active = session
+        confirmMode = announcement.confirmMode
         nextTimerAtMs = nowMs + REMOTE_TIMEOUT_MS
         return release
     }
@@ -99,6 +131,9 @@ class OffNetworkVideoGroupCall(private val groupId: String, private val localUse
     private fun clear() {
         active = null
         nextTimerAtMs = null
+        localAnnouncement = null
+        confirmMode = false
+        acceptedUsers = emptySet()
     }
 
     private fun rememberEnd(id: UUID, nowMs: Long) {
@@ -113,10 +148,11 @@ class OffNetworkVideoGroupCall(private val groupId: String, private val localUse
     }
 }
 
-private data class GroupVideoMessage(val session: OffNetworkVideoGroupSession, val ended: Boolean = false) {
+/** Prototype immediate stop, carried on its own port outside MONP. */
+private class GroupVideoEnd(val session: OffNetworkVideoGroupSession) {
     fun encode(): ByteArray = buildJsonObject {
         put("protocol", PROTOCOL)
-        put("type", if (ended) "END" else "ANNOUNCE")
+        put("type", "END")
         put("session", session.id.toString())
         put("group", session.groupId)
         put("sender", session.senderId)
@@ -124,14 +160,14 @@ private data class GroupVideoMessage(val session: OffNetworkVideoGroupSession, v
         put("video", VIDEO)
         put("port", OFF_NETWORK_VIDEO_PORT)
     }.toString().encodeToByteArray().also {
-        require(it.size <= OFF_NETWORK_VIDEO_DATAGRAM_BYTES) { "Group video announcement is too large" }
+        require(it.size <= OFF_NETWORK_VIDEO_DATAGRAM_BYTES) { "Group video end message is too large" }
     }
 
     companion object {
         private const val PROTOCOL = "openmcx-group-video/1"
         private const val VIDEO = "H264/RTP/96/90000"
 
-        fun decode(bytes: ByteArray): GroupVideoMessage? {
+        fun decode(bytes: ByteArray): OffNetworkVideoGroupSession? {
             if (bytes.size > OFF_NETWORK_VIDEO_DATAGRAM_BYTES) return null
             val obj = try {
                 Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
@@ -143,17 +179,13 @@ private data class GroupVideoMessage(val session: OffNetworkVideoGroupSession, v
             if (obj.text("protocol") != PROTOCOL || obj.text("video") != VIDEO ||
                 (obj["port"] as? JsonPrimitive)?.intOrNull != OFF_NETWORK_VIDEO_PORT
             ) return null
-            val ended = when (obj.text("type")) {
-                "ANNOUNCE" -> false
-                "END" -> true
-                else -> return null
-            }
+            if (obj.text("type") != "END") return null
             val id = obj.text("session")?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: return null
             val group = obj.text("group")?.takeIf { it.isNotBlank() } ?: return null
             val sender = obj.text("sender")?.takeIf { it.isNotBlank() } ?: return null
             val transport = obj.text("transport")
             val mode = OffNetworkVideoGroupMode.entries.firstOrNull { it.wireName == transport } ?: return null
-            return GroupVideoMessage(OffNetworkVideoGroupSession(id, group, sender, mode), ended)
+            return OffNetworkVideoGroupSession(id, group, sender, mode)
         }
 
         private fun JsonObject.text(name: String): String? =

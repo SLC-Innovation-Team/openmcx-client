@@ -105,7 +105,8 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                 WifiDirectUdpProbePanel(link.interfaceName, link.isGroupOwner, link.ownerAddress)
                 if (profile != null) {
                     val transport = remember(context, link) { WifiDirectOffNetworkTransport(context, link.interfaceName) }
-                    MonpCallPanel(transport, profile)
+                    val monp = rememberOffNetworkMonp(transport)
+                    if (monp != null) MonpCallPanel(transport, profile, monp.voice)
                     val owner = link.ownerAddress as? Inet4Address
                     if (link.isGroupOwner || owner != null) {
                         val mediaLock = remember { Mutex() }
@@ -122,7 +123,7 @@ internal fun WifiDirectPanel(profile: OffNetworkProfile?) {
                             }
                         }
                         OffNetworkVideoButton(mediaLock, openVideoChannel)
-                        OffNetworkGroupVideoPanel(transport, profile, mediaLock, openVideoChannel)
+                        if (monp != null) OffNetworkGroupVideoPanel(transport, profile, monp.video, mediaLock, openVideoChannel)
                     }
                 }
             }

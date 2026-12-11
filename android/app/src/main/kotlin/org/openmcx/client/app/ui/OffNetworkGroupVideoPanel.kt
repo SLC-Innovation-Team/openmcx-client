@@ -41,29 +41,33 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.openmcx.client.app.offnetwork.OffNetworkDatagramChannel
+import org.openmcx.client.app.offnetwork.OffNetworkMonpSignalling
 import org.openmcx.client.app.offnetwork.OffNetworkTransport
-import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_GROUP_SIGNALLING_PORT
+import org.openmcx.client.offnetwork.MonpVideoCarrier
+import org.openmcx.client.offnetwork.OFF_NETWORK_MONP_GROUP
+import org.openmcx.client.offnetwork.OFF_NETWORK_VIDEO_GROUP_END_PORT
 import org.openmcx.client.offnetwork.OffNetworkProfile
 import org.openmcx.client.offnetwork.OffNetworkVideoGroupCall
 import org.openmcx.client.offnetwork.OffNetworkVideoGroupMode
 import org.openmcx.client.offnetwork.OffNetworkVideoGroupSession
 
-private const val VIDEO_SIGNALLING_GROUP = "239.255.24.37"
 private val groupVideoTransports = DirectVideoTransport.entries.filter { it.groupMode != null }
 
 @Composable
 internal fun OffNetworkGroupVideoPanel(
     transport: OffNetworkTransport,
     profile: OffNetworkProfile,
+    monp: OffNetworkMonpSignalling.Endpoint,
     mediaLock: Mutex,
     openChannel: OpenOffNetworkVideoChannel,
 ) {
     val context = LocalContext.current
     val senderId = profile.identity.id
     val groupId = profile.group.id
-    val events = remember(transport, groupId, senderId) { Channel<GroupVideoEvent>(Channel.BUFFERED) }
+    val events = remember(transport, monp, groupId, senderId) { Channel<GroupVideoEvent>(Channel.BUFFERED) }
     var ready by remember(events) { mutableStateOf(false) }
     var active by remember(events) { mutableStateOf<OffNetworkVideoGroupSession?>(null) }
+    var acceptedUsers by remember(events) { mutableStateOf(emptySet<String>()) }
     var joinedSession by remember(events) { mutableStateOf<UUID?>(null) }
     var showSetup by remember(events) { mutableStateOf(false) }
     var mode by remember(events) { mutableStateOf(DirectVideoTransport.DIRECT_MULTI_UNICAST) }
@@ -87,15 +91,21 @@ internal fun OffNetworkGroupVideoPanel(
     LaunchedEffect(events) {
         try {
             withContext(Dispatchers.IO) {
-                val group = InetAddresses.parseNumericAddress(VIDEO_SIGNALLING_GROUP) as Inet4Address
-                val call = OffNetworkVideoGroupCall(groupId, senderId)
-                transport.openGroup(group, OFF_NETWORK_VIDEO_GROUP_SIGNALLING_PORT).use { channel ->
+                val group = InetAddresses.parseNumericAddress(OFF_NETWORK_MONP_GROUP) as Inet4Address
+                val call = OffNetworkVideoGroupCall(groupId, senderId, transport.localIpv4Address)
+                transport.openGroup(group, OFF_NETWORK_VIDEO_GROUP_END_PORT).use { endChannel ->
                     coroutineScope {
-                        launch { channel.receive { events.send(GroupVideoEvent.Packet(it)) } }
+                        launch { monp.receive { events.send(GroupVideoEvent.Packet(it)) } }
+                        launch {
+                            endChannel.receive {
+                                if (!MonpVideoCarrier.matches(it)) events.send(GroupVideoEvent.Packet(it))
+                            }
+                        }
                         withContext(Dispatchers.Main) { ready = true }
-                        runGroupVideoCall(channel, call, events) { session ->
+                        runGroupVideoCall(monp, endChannel, call, events) { session, accepted ->
                             withContext(Dispatchers.Main) {
                                 active = session
+                                acceptedUsers = accepted
                                 if (session?.id != joinedSession) joinedSession = null
                                 if (session != null) showSetup = false
                             }
@@ -110,6 +120,7 @@ internal fun OffNetworkGroupVideoPanel(
         } finally {
             ready = false
             active = null
+            acceptedUsers = emptySet()
             joinedSession = null
             showSetup = false
         }
@@ -166,6 +177,11 @@ internal fun OffNetworkGroupVideoPanel(
                 mediaLock = mediaLock,
                 fixedRole = if (sending) VideoRole.SEND else VideoRole.WATCH,
                 title = "Group video · ${profile.group.displayName}",
+                sessionDetails = if (sending) {
+                    if (acceptedUsers.isEmpty()) "Awaiting group call acceptances"
+                    else "Accepted: ${acceptedUsers.joinToString()}"
+                } else null,
+                onMediaReady = { if (!sending) events.trySend(GroupVideoEvent.Accept(session.id)) },
                 onMediaFailure = { status = it },
             ) {
                 if (sending) events.trySend(GroupVideoEvent.Stop(session.id))
@@ -178,16 +194,18 @@ internal fun OffNetworkGroupVideoPanel(
 private sealed interface GroupVideoEvent {
     data class Start(val mode: OffNetworkVideoGroupMode) : GroupVideoEvent
     data class Stop(val id: UUID) : GroupVideoEvent
+    data class Accept(val id: UUID) : GroupVideoEvent
     data class Packet(val bytes: ByteArray) : GroupVideoEvent
     data object Timer : GroupVideoEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun runGroupVideoCall(
-    channel: OffNetworkDatagramChannel,
+    monp: OffNetworkMonpSignalling.Endpoint,
+    endChannel: OffNetworkDatagramChannel,
     call: OffNetworkVideoGroupCall,
     events: Channel<GroupVideoEvent>,
-    onState: suspend (OffNetworkVideoGroupSession?) -> Unit,
+    onState: suspend (OffNetworkVideoGroupSession?, Set<String>) -> Unit,
 ) {
     while (true) {
         val event = select<GroupVideoEvent> {
@@ -198,16 +216,20 @@ private suspend fun runGroupVideoCall(
         }
         val now = SystemClock.elapsedRealtime()
         val previous = call.active
+        val previousAccepted = call.acceptedUsers
         val outgoing = when (event) {
-            is GroupVideoEvent.Start -> call.start(event.mode, now)
+            is GroupVideoEvent.Start -> call.start(event.mode, now, System.currentTimeMillis() / 1000)
             is GroupVideoEvent.Stop -> call.stop(event.id, now)
+            is GroupVideoEvent.Accept -> call.accept(event.id, now)
             is GroupVideoEvent.Packet -> call.receive(event.bytes, now)
             GroupVideoEvent.Timer -> call.onTimer(now)
         }
         if (outgoing != null) {
-            val copies = if (event is GroupVideoEvent.Stop) 3 else 1
-            repeat(copies) { channel.send(outgoing) }
+            if (MonpVideoCarrier.matches(outgoing)) monp.send(outgoing)
+            else repeat(3) { endChannel.send(outgoing) }
         }
-        if (call.active != previous) onState(call.active)
+        if (call.active != previous || call.acceptedUsers != previousAccepted) {
+            onState(call.active, call.acceptedUsers)
+        }
     }
 }
